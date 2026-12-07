@@ -196,7 +196,9 @@ def name_match(query: E, result: E, config: ScoringConfig) -> FtResult:
     # against a Person result then gets person-name handling: INITIAL symbols,
     # the person tagger and person name-order alignment.
     query_names = entity_names(query, prop=name_prop, is_query=True, type_tag=type_tag)
-    result_names = entity_names(result, prop=name_prop, type_tag=type_tag)
+    result_names = entity_names(
+        result, prop=name_prop, is_query=False, type_tag=type_tag
+    )
 
     # For literal matches, return early instead of performing all the magic. This addresses
     # a user surprise where literal matches can score below 1.0 after name de-duplication has
