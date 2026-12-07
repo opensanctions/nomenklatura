@@ -216,6 +216,18 @@ post-hoc.
   `category` carries the contributor's error type (e.g.
   `holding-vs-operating`, `vessel-vs-owner`); `notes` names the
   source pair file.
+- `cyrillic_cis` (400 rows) — Russian, Ukrainian, and CIS person,
+  company, organization, and vessel name pairs taken verbatim from
+  public OpenSanctions bulk datasets (`ua_nsdc_sanctions`,
+  `ua_war_sanctions`, `us_ofac_sdn`, `eu_fsf`, `gb_fcdo_sanctions`,
+  `ru_cbr_banks`) and labelled deterministically by shared or
+  disjoint government identifiers (`INN`, `OGRN`, `IMO`) plus
+  disjoint `birthDate` for person non-matches. `category` names
+  the linguistic or structural phenomenon (e.g.
+  `cyrillic-latin-person`, `ukrainian-russian-variant`,
+  `patronymic-omission`, `homoglyph-corruption`,
+  `numbered-plant-or-branch`); `notes` records the governing
+  identifiers and source registries.
 
 Planned additions:
 
