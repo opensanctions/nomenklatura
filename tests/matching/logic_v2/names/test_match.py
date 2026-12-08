@@ -1,4 +1,7 @@
+from followthemoney.names import entity_names as ftm_entity_names
+
 from nomenklatura.matching.logic_v2.model import LogicV2
+from nomenklatura.matching.logic_v2.names import analysis
 from nomenklatura.matching.logic_v2.names.analysis import entity_names
 from nomenklatura.matching.logic_v2.names.magic import (
     extra_match_weights,
@@ -107,3 +110,17 @@ def test_stopword_extra_weight_uses_part_tag():
     entity = e("Person", name="Charles de Gaulle", lastName="de Gaulle")
     name, part = _part(entity, "de")
     assert weight_extra_match((part,), extra_match_weights(name)) == 1.0
+
+
+def test_name_match_analyzes_result_names_once(monkeypatch):
+    calls = []
+
+    def counting(entity, *args, **kwargs):
+        calls.append(entity.id)
+        return ftm_entity_names(entity, *args, **kwargs)
+
+    monkeypatch.setattr(analysis, "ftm_entity_name", counting)
+    query = e("Person", name="Jonas Analyzeonce")
+    result = e("Person", name=["Jonas K Analyzeonce", "J Analyzeonce"])
+    name_match(query, result, config)
+    assert calls.count(result.id) == 1
