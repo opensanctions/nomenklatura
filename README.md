@@ -121,6 +121,34 @@ Maturin builds `nomenklatura._core` from `rust/`. Rebuild after changing Rust
 code. Use `make rust-test` for standalone Rust tests and `make rust-fmt` to
 format the sources. Use `make develop` for optimized builds before timing.
 
+To try the experimental redb index with a DuckDB blocker database containing
+`term_frequencies_all`, run the following from the repository root.
+
+```bash
+make develop
+python -m contrib.bench_redb /path/to/index.duckdb --limit 10000
+python -m contrib.bench_redb /path/to/index.duckdb --all --batch-size 50000
+```
+
+The script opens the input read-only, writes a temporary redb index and
+checks every selected posting list after reopening it. Python reads rows
+in batches and compares one posting list at a time. Allow temporary disk
+space for the index and DuckDB's verification sort. The production blocker
+still uses DuckDB.
+
+For an xref index that already contains the filtered `term_frequencies`
+table, generate the full ranking for review with the following command.
+
+```bash
+python -m contrib.redb_candidates /path/to/index.duckdb data/candidates.parquet
+```
+
+Rust scores shared terms one entity at a time. Python checks schema
+compatibility and DuckDB sorts the pairs by descending score, then by ID.
+The output includes weak pairs for comparison. These are blocker scores
+before resolver checks or final matching. Allow space for a temporary CSV
+of all candidate pairs.
+
 ### Releasing
 
 ```bash
