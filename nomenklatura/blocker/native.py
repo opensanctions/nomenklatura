@@ -73,9 +73,13 @@ def match_entities(
     subjects: Iterable[StatementEntity],
     posting_budget: int = 100,
     limit: int = 50,
-    ranking: str = "cosine",
+    ranking: str = "normalized",
 ) -> Iterator[tuple[Identifier, BlockingMatches]]:
-    """Include empty groups so callers can handle direct ID matches separately."""
+    """Rank each subject independently, including those with no candidates.
+
+    Scores order the shortlist and can exceed one. Use the ER matcher for
+    confidence. Direct ID and confirmed matches belong to the caller.
+    """
     validate_ranking(ranking)
     if posting_budget <= 0 or limit <= 0:
         raise ValueError("posting_budget and limit must be positive")
