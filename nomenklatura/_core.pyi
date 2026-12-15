@@ -1,5 +1,46 @@
 from os import PathLike
 
+class PostingIndex:
+    """Experimental on-disk multimap for pre-weighted blocker terms."""
+
+    @staticmethod
+    def create(path: str | PathLike[str]) -> PostingIndex: ...
+    @staticmethod
+    def open(path: str | PathLike[str]) -> PostingIndex: ...
+    def add_batch(self, rows: list[tuple[str, str, str, float]]) -> None:
+        """Insert (field, token, entity ID, weight) rows in one transaction."""
+    def lookup(self, field: str, token: str) -> list[tuple[str, float]]: ...
+    def candidates(
+        self, subject: str, terms: list[tuple[str, str, float]]
+    ) -> list[tuple[str, float]]:
+        """Return lower-ID candidates and scores before schema filtering."""
+    def close(self) -> None: ...
+
+IndexRow = tuple[str, str, list[tuple[str, str]]]
+
+class BlockerIndex:
+    """Immutable rare-first index. Each row is an ID, schema and field/token pairs."""
+
+    @staticmethod
+    def create(
+        path: str | PathLike[str], compatibility: list[tuple[str, str]]
+    ) -> BlockerIndex: ...
+    @staticmethod
+    def open(
+        path: str | PathLike[str], cache_mb: int = 256, memory_forward: bool = False
+    ) -> BlockerIndex: ...
+    def add_batch(self, rows: list[IndexRow]) -> None: ...
+    def finalize(self) -> None: ...
+    def ids(self, start: int, count: int) -> list[str]: ...
+    def stats(self) -> dict[str, int]: ...
+    def search_batch(
+        self, subjects: list[IndexRow], posting_budget: int = 100, limit: int = 50
+    ) -> list[list[tuple[str, float]]]: ...
+    def neighbours_batch(
+        self, ids: list[str], posting_budget: int = 100, limit: int = 50
+    ) -> list[list[tuple[str, float]]]: ...
+    def close(self) -> None: ...
+
 EntityRow = tuple[
     str,
     str,
