@@ -121,33 +121,52 @@ Maturin builds `nomenklatura._core` from `rust/`. Rebuild after changing Rust
 code. Use `make rust-test` for standalone Rust tests and `make rust-fmt` to
 format the sources. Use `make develop` for optimized builds before timing.
 
-To try the experimental redb index with a DuckDB blocker database containing
-`term_frequencies_all`, run the following from the repository root.
+### Native entity blocking
+
+DuckDB is the default. To try the Rust blocker on a short review queue,
+select the native backend and normalized ranking explicitly.
 
 ```bash
-make develop
-python -m contrib.bench_redb /path/to/index.duckdb --limit 10000
-python -m contrib.bench_redb /path/to/index.duckdb --all --batch-size 50000
+nk xref entities.ftm.json --blocker native --ranking normalized --limit 5000
 ```
 
-The script opens the input read-only, writes a temporary redb index and
-checks every selected posting list after reopening it. Python reads rows
-in batches and compares one posting list at a time. Allow temporary disk
-space for the index and DuckDB's verification sort. The production blocker
-still uses DuckDB.
+In Python pass `blocker_options={"backend": "native", "ranking": "normalized"}`
+to `xref()`. The default posting budget is 100 per query. Each endpoint can
+nominate up to 50 neighbours. Set `posting_budget` and `max_candidates` in
+the options to change those limits. The temporary index lives under the
+xref index directory. It closes before scoring. The pair queue keeps up
+to `limit * limit_factor` entries in memory, including candidates the live
+resolver may later skip. Xref stops at `limit` suggestions. On sanctions,
+normalized ranking found more corroborated identities in a short run.
+Cosine covered more identities over 50,000 comparisons.
 
-For an xref index that already contains the filtered `term_frequencies`
-table, generate the full ranking for review with the following command.
+For enrichment, build a snapshot from an eligible target view once and
+query it with a stream of subjects. Use a fresh path when the data,
+resolution or tokenizer changes.
 
-```bash
-python -m contrib.redb_candidates /path/to/index.duckdb data/candidates.parquet
+```python
+from pathlib import Path
+from nomenklatura.blocker import native
+
+path = Path("targets.redb")
+native.build(path, target_view.entities())
+with native.open_index(path, memory=64) as index:
+    for subject_id, matches in native.match_entities(index, subjects):
+        for target_id, retrieval_score in matches:
+            print(subject_id, target_id, retrieval_score)
 ```
 
-Rust scores shared terms one entity at a time. Python checks schema
-compatibility and DuckDB sorts the pairs by descending score, then by ID.
-The output includes weak pairs for comparison. These are blocker scores
-before resolver checks or final matching. Allow space for a temporary CSV
-of all candidate pairs.
+The cache size is in MiB. Keep a single handle open for repeated queries.
+Each matchable subject with an ID gets a result, including empty lists.
+Same-ID matches and confirmed links should be retrieved separately.
+
+Native xref defaults to `cosine` and `native.match_entities` defaults to
+`normalized`. Pass `ranking="cosine"` to recover the prior enrichment order.
+Both modes support `cosine`, `idf`, `saturated` and `normalized`. The latter
+three are unbounded retrieval scores and require ER scoring in xref. Only
+the ER scorer should drive automatic merges. A token shared by every
+record contributes zero weight, so tiny uniform collections can return
+empty lists. See [evaluation and rollout](plans/blocker-ranking.md).
 
 ### Releasing
 
