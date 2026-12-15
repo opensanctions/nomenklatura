@@ -204,7 +204,58 @@ def test_parquet_parity(tmp_path: Path, test_dataset, donations_json, resolver):
                     for entity in view.entities(prefetch_nested=True)
                 }
 
-            assert graph(actual) == graph(expected)
+            reference = graph(expected)
+            assert graph(actual) == reference
+            first, second = list(reference)[:2]
+            ids = [second, "missing", first, second]
+            for view in (actual, expected):
+                aligned = view.get_entities_aligned(ids)
+                assert [e.id if e else None for e in aligned] == [
+                    second,
+                    None,
+                    first,
+                    second,
+                ]
         finally:
             store.close()
             control.close()
+
+
+def test_aligned_live_rollback(tmp_path: Path, resolver, db_session):
+    from nomenklatura.resolver import NativeLinker
+
+    ds = Dataset.make({"name": "alpha"})
+    path = tmp_path / "aligned.redb"
+    build(
+        path,
+        [
+            Statement("a", "name", "Company", "A", "alpha"),
+            Statement("b", "name", "Company", "B", "alpha"),
+            Statement("d", "parent", "Company", "b", "alpha"),
+            Statement("e", "parent", "Company", "b", "alpha", original_value="source"),
+        ],
+    )
+    store = RedbStore(ds, resolver.linker, path)
+    try:
+        view = store.default_view()
+        before = view.get_entity("d").get_statements("parent")[0]
+        db_session.checkpoint()
+        head = resolver.decide("a", "b", Judgement.POSITIVE).id
+        values = view.get_entities_aligned(["b", "missing", "a", "b"])
+        assert [x.id if x else None for x in values] == [head, None, head, head]
+        assert view.get_entities_aligned([]) == []
+        for raw, original in [("d", "b"), ("e", "source")]:
+            stmt = view.get_entity(raw).get_statements("parent")[0]
+            assert stmt.value == head
+            assert stmt.original_value == original
+        assert (
+            view.get_entity("d").get_statements("parent")[0].id
+            == before.clone(value=head).id
+        )
+        with pytest.raises(ValueError, match="pool"):
+            store.index.read_clusters(["a"], NativeLinker()._index, False, True)
+        db_session.rollback()
+        assert view.get_entity("d").get("parent") == ["b"]
+        assert [e.id for e in view.get_entities_aligned(["b", "a"])] == ["b", "a"]
+    finally:
+        store.close()

@@ -14,7 +14,7 @@ from followthemoney.statement.util import get_prop_type
 
 from nomenklatura import duck
 from nomenklatura._core import EntityIndex, IdentifierPool
-from nomenklatura.resolver import Linker, NativeLinker
+from nomenklatura.resolver import Linker, LiveLinker, NativeLinker
 from nomenklatura.store.base import Store, View
 from nomenklatura.store.duckdb_batch import STMT_COLUMNS
 
@@ -139,56 +139,72 @@ class RedbStore(Store[DS, SE]):
     def _sources(self, canonical: str) -> list[str]:
         return sorted(self.linker.get_referents(canonical) | {canonical})
 
+    def _python_groups(
+        self, batch: list[str], datasets: set[str] | None, external: bool
+    ) -> list[list[tuple[str, list[EntityRow]]]]:
+        groups = [self._sources(key) for key in batch]
+        records = iter(self.index.get_many([raw for group in groups for raw in group]))
+
+        def visible() -> list[EntityRow]:
+            return [
+                row
+                for row in next(records) or ()
+                if (datasets is None or row[3] in datasets) and (external or not row[7])
+            ]
+
+        return [[(raw, visible()) for raw in group] for group in groups]
+
     def _read(
-        self, ids: Iterable[str], datasets: set[str] | None, external: bool
+        self,
+        ids: Iterable[str],
+        datasets: set[str] | None,
+        external: bool,
+        scope: bytes | None = None,
     ) -> Generator[SE, None, None]:
-        """Resolve aliases and read bounded groups of clusters in one transaction."""
+        """Resolve canonical keys in bounded groups, keeping FtM assembly in Python."""
         source = iter(ids)
+        linker = self.linker
+        native = isinstance(linker, NativeLinker)
+        if native and datasets is not None and scope is None:
+            scope = self.index.scope(list(datasets))
+        assemble = self.assemble_resolved if native else self.assemble
         while batch := list(islice(source, 128)):
-            groups = [(key, self._sources(key)) for key in batch]
-            raw_ids = [raw for _, members in groups for raw in members]
-            records = iter(self.index.get_many(raw_ids))
-            for canonical, members in groups:
-                statements = []
-                for raw in members:
-                    for (
-                        prop,
-                        schema,
-                        value,
-                        dataset,
-                        lang,
-                        original,
-                        first,
-                        is_external,
-                        key,
-                        last,
-                        origin,
-                        _,
-                    ) in next(records) or ():
-                        if (datasets is not None and dataset not in datasets) or (
-                            is_external and not external
-                        ):
-                            continue
-                        statements.append(
-                            Statement(
-                                raw,
-                                prop,
-                                schema,
-                                value,
-                                dataset,
-                                lang,
-                                original,
-                                first,
-                                is_external,
-                                id=key,
-                                canonical_id=canonical,
-                                last_seen=last,
-                                origin=origin,
-                            )
+            while batch:
+                if isinstance(linker, NativeLinker):
+                    # Resolve the current index each time, including after rollbacks.
+                    groups, _ = self.index.read_clusters(
+                        batch,
+                        linker._index,
+                        isinstance(linker, LiveLinker),
+                        external,
+                        scope,
+                    )
+                else:
+                    groups = self._python_groups(batch, datasets, external)
+                for canonical, group in zip(batch, groups, strict=False):
+                    statements = [
+                        Statement(
+                            raw,
+                            prop,
+                            schema,
+                            value,
+                            dataset,
+                            lang,
+                            original,
+                            first,
+                            is_external,
+                            key or None,
+                            canonical,
+                            last,
+                            origin,
                         )
-                entity = self.assemble(statements)
-                if entity is not None:
-                    yield entity
+                        for raw, rows in group
+                        for prop, schema, value, dataset, lang, original, first, is_external, key, last, origin, _ in rows
+                    ]
+                    entity = assemble(statements)
+                    if entity is not None:
+                        yield entity
+                batch = batch[len(groups) :]
 
     def get_entity(
         self, id: str, *, datasets: set[str] | None = None, external: bool = False
@@ -209,19 +225,23 @@ class RedbStore(Store[DS, SE]):
 class RedbView(View[DS, SE]):
     store: RedbStore[DS, SE]
 
+    def __init__(self, store: RedbStore[DS, SE], scope: DS, external: bool = False):
+        super().__init__(store, scope, external)
+        self._scope = store.index.scope(list(self.dataset_names))
+
     def has_entity(self, id: str) -> bool:
         return self.get_entity(id) is not None
 
     def get_entity(self, id: str) -> SE | None:
-        return self.store.get_entity(
-            id, datasets=self.dataset_names, external=self.external
+        key = self.store.linker.get_canonical(id)
+        return next(
+            self.store._read([key], self.dataset_names, self.external, self._scope),
+            None,
         )
 
-    def _keys(
-        self, *, schema: str | None = None, target: str | None = None
-    ) -> Iterator[str]:
+    def _keys(self, *, schema: str | None = None) -> Iterator[str]:
         start = 0
-        while page := self.store.index.page(start, 512, schema, target):
+        while page := self.store.index.page(start, 512, schema, None):
             for _, raw in page:
                 yield raw
             start = page[-1][0] + 1
@@ -251,7 +271,7 @@ class RedbView(View[DS, SE]):
 
     def get_entities(self, ids: Iterable[str]) -> Generator[SE, None, None]:
         yield from self.store._read(
-            self._unique(ids), self.dataset_names, self.external
+            self._unique(ids), self.dataset_names, self.external, self._scope
         )
 
     def entities(
@@ -270,15 +290,27 @@ class RedbView(View[DS, SE]):
             if entity.schema in include_schemata:
                 yield entity
 
+    def get_entities_aligned(self, ids: list[str]) -> list[SE | None]:
+        keys = [self.store.linker.get_canonical(key) for key in ids]
+        found = {
+            entity.id: entity
+            for entity in self.store._read(
+                dict.fromkeys(keys), self.dataset_names, self.external, self._scope
+            )
+        }
+        return [found.get(key) for key in keys]
+
+    def _owners(self, id: str) -> Iterator[str]:
+        targets = self.store._sources(id)
+        pos = start = 0
+        while pos < len(targets):
+            pos, start, owners = self.store.index.owners(targets, pos, start)
+            yield from owners
+
     def get_inverted(self, id: str) -> Generator[tuple[Property, SE], None, None]:
         if self.store.linker.get_canonical(id) != id:
             return
-        owners = (
-            raw
-            for target in self.store._sources(id)
-            for raw in self._keys(target=target)
-        )
-        for entity in self.get_entities(owners):
+        for entity in self.get_entities(self._owners(id)):
             # Recheck roles on the scoped, resolved entity. An indexed edge
             # can be hidden or point at a different canonical after a split.
             for prop, value in entity.itervalues():

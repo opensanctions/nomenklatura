@@ -1,6 +1,6 @@
 //! Immutable source records. Persistent ordinals are translated to the current
 //! linker's pool on open. Neither canonical IDs nor resolved edges go on disk.
-use crate::linker::{EntityId, IdentifierPool};
+use crate::linker::{Clusters, EntityId, IdentifierPool};
 use redb::{Database, ReadableDatabase, ReadableTable, TableDefinition};
 use std::io::{Error, ErrorKind};
 use std::path::Path;
@@ -35,6 +35,26 @@ pub type Row = (
     Option<String>,
     bool,
 );
+
+pub type Group = Vec<(String, Vec<Row>)>;
+
+pub struct Selection<'a> {
+    pub clusters: &'a Clusters,
+    pub live: bool,
+    pub datasets: Option<&'a [u8]>,
+    pub external: bool,
+}
+
+impl Selection<'_> {
+    fn canonical<'a>(&self, pool: &'a IdentifierPool, key: &'a str) -> &'a str {
+        if self.live {
+            self.clusters.live_canonical(pool, key)
+        } else {
+            self.clusters.canonical(pool, key)
+        }
+        .unwrap_or(key)
+    }
+}
 
 #[derive(Default)]
 struct Dictionary {
@@ -126,39 +146,71 @@ impl Dictionary {
         Ok((bytes, schemas, targets))
     }
 
-    fn decode(&self, pool: &IdentifierPool, mut data: &[u8]) -> Result<Vec<Row>> {
+    fn decode(
+        &self,
+        pool: &IdentifierPool,
+        mut data: &[u8],
+        selection: Option<&Selection<'_>>,
+        discarded: &mut usize,
+    ) -> Result<Vec<Row>> {
         let mut rows = Vec::new();
+        let label = |code: u32| -> Result<String> {
+            Ok(self
+                .labels
+                .resolve(code as usize)
+                .ok_or_else(|| invalid("bad label"))?
+                .to_owned())
+        };
         while !data.is_empty() {
-            let mut label = || -> Result<String> {
-                let code = number(&mut data)?;
-                Ok(self
-                    .labels
-                    .resolve(code as usize)
-                    .ok_or_else(|| invalid("bad label"))?
-                    .to_owned())
-            };
-            let (prop, schema, dataset) = (label()?, label()?, label()?);
+            let (prop, schema, dataset) =
+                (number(&mut data)?, number(&mut data)?, number(&mut data)?);
             let flags = take(&mut data, 1)?[0];
+            let external = flags & 1 != 0;
             let reference = flags & 2 != 0;
             let value = if reference {
-                self.name(pool, number(&mut data)?)?.to_owned()
+                self.name(pool, number(&mut data)?)?
             } else {
                 string(&mut data)?
             };
             let id = string(&mut data)?;
             let mut field = |bit: u8| (flags & bit != 0).then(|| string(&mut data)).transpose();
+            let lang = field(4)?;
+            let original = field(8)?;
+            let first = field(16)?;
+            let last = field(32)?;
+            let origin = field(64)?;
+            // Borrow strings until we know the statement is visible.
+            if let Some(filter) = selection
+                && ((external && !filter.external)
+                    || filter
+                        .datasets
+                        .is_some_and(|ds| ds.get(dataset as usize) != Some(&1)))
+            {
+                *discarded += 1;
+                continue;
+            }
+            let resolved = match selection {
+                Some(filter) if reference => filter.canonical(pool, value),
+                _ => value,
+            };
+            // Mirror Statement.clone: changing the value invalidates the ID.
+            let (id, original) = if resolved != value {
+                ("", original.filter(|v| !v.is_empty()).or(Some(value)))
+            } else {
+                (id, original)
+            };
             rows.push((
-                prop,
-                schema,
-                value,
-                dataset,
-                field(4)?,
-                field(8)?,
-                field(16)?,
-                flags & 1 != 0,
-                id,
-                field(32)?,
-                field(64)?,
+                label(prop)?,
+                label(schema)?,
+                resolved.to_owned(),
+                label(dataset)?,
+                lang.map(str::to_owned),
+                original.map(str::to_owned),
+                first.map(str::to_owned),
+                external,
+                id.to_owned(),
+                last.map(str::to_owned),
+                origin.map(str::to_owned),
                 reference,
             ));
         }
@@ -179,9 +231,9 @@ fn take<'a>(input: &mut &'a [u8], n: usize) -> Result<&'a [u8]> {
 fn number(input: &mut &[u8]) -> Result<u32> {
     Ok(u32::from_le_bytes(take(input, 4)?.try_into()?))
 }
-fn string(input: &mut &[u8]) -> Result<String> {
+fn string<'a>(input: &mut &'a [u8]) -> Result<&'a str> {
     let n = number(input)?;
-    Ok(std::str::from_utf8(take(input, n as usize)?)?.to_owned())
+    Ok(std::str::from_utf8(take(input, n as usize)?)?)
 }
 
 pub struct EntityIndex {
@@ -310,10 +362,93 @@ impl EntityIndex {
                 };
                 table
                     .get(key)?
-                    .map(|v| self.dict.decode(pool, v.value()))
+                    .map(|v| self.dict.decode(pool, v.value(), None, &mut 0))
                     .transpose()
             })
             .collect()
+    }
+
+    pub fn scope(&self, datasets: &[String]) -> Vec<u8> {
+        let mut visible = vec![0; self.dict.labels.len()];
+        for name in datasets {
+            if let Some(code) = self.dict.labels.lookup(name) {
+                visible[code.index()] = 1;
+            }
+        }
+        visible
+    }
+
+    /// The caller supplies canonical keys and consumes a prefix of the request.
+    /// Finish the current cluster even if its records exceed the batch budget.
+    pub fn read_clusters(
+        &self,
+        pool: &IdentifierPool,
+        ids: &[String],
+        selection: &Selection<'_>,
+    ) -> Result<(Vec<Group>, usize)> {
+        self.readable()?;
+        let tx = self.db.begin_read()?;
+        let table = tx.open_table(RECORDS)?;
+        let mut groups = Vec::with_capacity(ids.len());
+        let mut bytes = 0;
+        let mut discarded = 0;
+        for key in ids {
+            let mut group = Vec::new();
+            if let Some(first) = pool.lookup(key) {
+                for member in selection.clusters.members_or_self(first) {
+                    let Some(&local) = self.dict.local.get(member.index()) else {
+                        continue;
+                    };
+                    if local == ABSENT {
+                        continue;
+                    }
+                    if let Some(data) = table.get(local)? {
+                        bytes += data.value().len();
+                        let rows = self.dict.decode(
+                            pool,
+                            data.value(),
+                            Some(selection),
+                            &mut discarded,
+                        )?;
+                        group.push((self.dict.name(pool, local)?.to_owned(), rows));
+                    }
+                }
+                group.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+            }
+            groups.push(group);
+            if bytes >= 4 << 20 {
+                break;
+            }
+        }
+        Ok((groups, discarded))
+    }
+
+    /// A page can span multiple raw targets in a single transaction.
+    pub fn owners(
+        &self,
+        pool: &IdentifierPool,
+        targets: &[String],
+        mut pos: usize,
+        mut start: u32,
+    ) -> Result<(usize, u32, Vec<String>)> {
+        self.readable()?;
+        let tx = self.db.begin_read()?;
+        let table = tx.open_table(INCOMING)?;
+        let mut rows = Vec::new();
+        while pos < targets.len() {
+            if let Some(key) = self.dict.lookup(pool, &targets[pos]) {
+                for entry in table.range((key, start)..=(key, u32::MAX))? {
+                    let id = entry?.0.value().1;
+                    rows.push(self.dict.name(pool, id)?.to_owned());
+                    if rows.len() == 512 {
+                        return Ok((pos, id + 1, rows));
+                    }
+                }
+            }
+            start = 0;
+            pos += 1;
+        }
+        Ok((pos, 0, rows))
     }
 
     /// Keyset pagination bounds read transactions even for very popular targets.

@@ -616,12 +616,31 @@ class Index:
         )
 
     def match_entities(
-        self, entities: Iterable[StatementEntity]
+        self, entities: Iterable[StatementEntity], *, include_empty: bool = False
     ) -> Generator[
         tuple[Identifier, BlockingMatches],
         None,
         None,
     ]:
+        if include_empty:
+            # Keep the subject roster independent of tokenization and stopwords.
+            # Grouping the input here must not change corpus-wide frequencies.
+            self.con.execute("CREATE OR REPLACE TEMP TABLE requested (id VARCHAR)")
+
+            def remember(
+                stream: Iterable[StatementEntity],
+            ) -> Iterable[StatementEntity]:
+                for batch in batched(stream, 128):
+                    ids = [
+                        e.id for e in batch if e.id is not None and e.schema.matchable
+                    ]
+                    if ids:
+                        self.con.execute(
+                            "INSERT INTO requested SELECT unnest(?)", [ids]
+                        )
+                    yield from batch
+
+            entities = remember(entities)
         self.load_entities("matching", entities)
         self._build_matching_stopwords()
         self._apply_stopwords(
@@ -629,10 +648,11 @@ class Index:
             "matching_filtered",
             stopwords_table="matching_stopwords",
         )
-        yield from self._find_matches()
+        yield from self._find_matches(include_empty)
 
     def _find_matches(
         self,
+        include_empty: bool = False,
     ) -> Generator[
         tuple[Identifier, BlockingMatches],
         None,
@@ -672,8 +692,16 @@ class Index:
             WINDOW w AS (PARTITION BY matching_id ORDER BY score DESC, matches_id)
         )
         WHERE rn <= ? AND score >= best * ?
-        ORDER BY matching_id, rn
         """
+        if include_empty:
+            matches_query = f"""
+                SELECT r.id, hits.matches_id, hits.score
+                FROM (SELECT DISTINCT id FROM requested) r
+                LEFT JOIN ({matches_query}) hits ON hits.matching_id = r.id
+                ORDER BY r.id, hits.score DESC, hits.matches_id
+            """
+        else:
+            matches_query += " ORDER BY matching_id, rn"
         started = perf_counter()
         results = self.con.execute(
             matches_query, [self.max_candidates, self.min_score_ratio]
@@ -692,7 +720,8 @@ class Index:
                         yield Identifier.get(previous_id), matches
                     matches = []
                     previous_id = matching_id
-                matches.append((Identifier.get(match_id), score))
+                if match_id is not None:
+                    matches.append((Identifier.get(match_id), score))
         if previous_id is not None:
             subjects += 1
             yield Identifier.get(previous_id), matches

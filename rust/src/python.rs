@@ -19,7 +19,7 @@ fn index_error(e: Box<dyn std::error::Error + Send + Sync>) -> PyErr {
     PyOSError::new_err(e.to_string())
 }
 
-use crate::entity::{EntityIndex, Row};
+use crate::entity::{EntityIndex, Group, Row, Selection};
 use linker::Pool;
 
 #[pyclass(name = "EntityIndex", module = "nomenklatura._core")]
@@ -29,9 +29,9 @@ struct PyEntityIndex {
 }
 
 impl PyEntityIndex {
-    fn inner(&mut self) -> PyResult<&mut EntityIndex> {
+    fn inner(&self) -> PyResult<&EntityIndex> {
         self.index
-            .as_mut()
+            .as_ref()
             .ok_or_else(|| PyValueError::new_err("EntityIndex is closed"))
     }
 }
@@ -77,7 +77,10 @@ impl PyEntityIndex {
         let pool = self.pool.clone_ref(py);
         let mut handle = pool.try_borrow_mut(py)?;
         let ids = &mut handle.0;
-        let db = self.inner()?;
+        let db = self
+            .index
+            .as_mut()
+            .ok_or_else(|| PyValueError::new_err("EntityIndex is closed"))?;
         py.detach(|| db.add_batch(ids, &records))
             .map_err(index_error)
     }
@@ -86,11 +89,60 @@ impl PyEntityIndex {
         let pool = self.pool.clone_ref(py);
         let handle = pool.try_borrow(py)?;
         let ids = &handle.0;
-        let db = self.inner()?;
+        let db = self
+            .index
+            .as_mut()
+            .ok_or_else(|| PyValueError::new_err("EntityIndex is closed"))?;
         py.detach(|| db.finalize(ids)).map_err(index_error)
     }
 
-    fn get_many(&mut self, py: Python<'_>, ids: Vec<String>) -> PyResult<Vec<Option<Vec<Row>>>> {
+    fn scope(&self, datasets: Vec<String>) -> PyResult<Vec<u8>> {
+        Ok(self.inner()?.scope(&datasets))
+    }
+
+    #[pyo3(signature=(ids, linker, live, external, scope=None))]
+    fn read_clusters(
+        &self,
+        py: Python<'_>,
+        ids: Vec<String>,
+        linker: &linker::ClusterIndex,
+        live: bool,
+        external: bool,
+        scope: Option<&[u8]>,
+    ) -> PyResult<(Vec<Group>, usize)> {
+        if !self.pool.is(&linker.pool) {
+            return Err(PyValueError::new_err(
+                "linker and store must share an identifier pool",
+            ));
+        }
+        let handle = self.pool.try_borrow(py)?;
+        let names = &handle.0;
+        let db = self.inner()?;
+        let selection = Selection {
+            clusters: &linker.clusters,
+            live,
+            datasets: scope,
+            external,
+        };
+        py.detach(|| db.read_clusters(names, &ids, &selection))
+            .map_err(index_error)
+    }
+
+    fn owners(
+        &self,
+        py: Python<'_>,
+        targets: Vec<String>,
+        pos: usize,
+        start: u32,
+    ) -> PyResult<(usize, u32, Vec<String>)> {
+        let handle = self.pool.try_borrow(py)?;
+        let names = &handle.0;
+        let db = self.inner()?;
+        py.detach(|| db.owners(names, &targets, pos, start))
+            .map_err(index_error)
+    }
+
+    fn get_many(&self, py: Python<'_>, ids: Vec<String>) -> PyResult<Vec<Option<Vec<Row>>>> {
         let pool = self.pool.clone_ref(py);
         let handle = pool.try_borrow(py)?;
         let names = &handle.0;
@@ -100,7 +152,7 @@ impl PyEntityIndex {
 
     #[pyo3(signature=(start,limit,schema=None,target=None))]
     fn page(
-        &mut self,
+        &self,
         py: Python<'_>,
         start: u32,
         limit: usize,

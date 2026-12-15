@@ -836,3 +836,27 @@ def test_matching_yields_all_subjects_with_candidates(
             assert [mid for mid, _ in matches[f"q{i}"]] == [f"a{i}", f"b{i}"]
     finally:
         index.close()
+
+
+def test_matching_empty_subjects(index_path, dstore, test_dataset):
+    index = make_manual_index(
+        index_path,
+        dstore,
+        [("Company", "t", "np", "np:token", 1)],
+        [("Company", "Company")],
+        10,
+    )
+    try:
+        index.con.execute("CREATE TABLE boosts (field TEXT, boost FLOAT)")
+        index._build_frequencies()
+        empty = StatementEntity.from_data(
+            test_dataset, {"schema": "Company", "id": "no-terms", "properties": {}}
+        )
+        assert list(index.match_entities([empty])) == []
+        assert [
+            (key.id, hits)
+            for key, hits in index.match_entities([empty], include_empty=True)
+        ] == [("no-terms", [])]
+        assert list(index.match_entities([], include_empty=True)) == []
+    finally:
+        index.close()

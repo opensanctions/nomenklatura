@@ -98,8 +98,7 @@ def xref(
             if not linker.check_candidate(left_id, right_id):
                 continue
 
-            left = view.get_entity(left_id)
-            right = view.get_entity(right_id)
+            left, right = view.get_entities_aligned([left_id, right_id])
             if left is None or left.id is None or right is None or right.id is None:
                 continue
 

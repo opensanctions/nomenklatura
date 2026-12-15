@@ -48,7 +48,13 @@ class Store(Generic[DS, SE]):
                         original_value=stmt.original_value or stmt._value,
                     )
             canonicals.append(stmt)
-        entity = self.entity_class.from_statements(self.dataset, canonicals)
+        return self.assemble_resolved(canonicals)
+
+    def assemble_resolved(self, statements: list[Statement]) -> SE | None:
+        """Assemble statements whose entity references are already canonical."""
+        if not statements:
+            return None
+        entity = self.entity_class.from_statements(self.dataset, statements)
         if entity.id is not None:
             entity.extra_referents.update(self.linker.get_referents(entity.id))
         return entity
@@ -139,6 +145,13 @@ class View(Generic[DS, SE]):
             entity = self.get_entity(id)
             if entity is not None:
                 yield entity
+
+    def get_entities_aligned(self, ids: list[str]) -> list[SE | None]:
+        """Resolve a bounded request in order, preserving misses and repeats.
+
+        Repeated keys may share the same entity. Treat the results as read-only.
+        """
+        return [self.get_entity(key) for key in ids]
 
     def get_inverted(self, id: str) -> Generator[tuple[Property, SE], None, None]:
         """Yield the entities that reference `id`.
