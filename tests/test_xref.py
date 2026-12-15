@@ -161,3 +161,78 @@ def test_xref_live_decisions(tmp_path, db_session, resolver, monkeypatch):
     assert resolver.get_judgement("b", "c") == Judgement.NEGATIVE
     assert resolver.get_judgement("a", "d") == Judgement.POSITIVE
     assert resolver.get_canonical("a") == resolver.get_canonical("b")
+
+
+def test_native_xref_live_queue(tmp_path, db_session, resolver):
+    from followthemoney import Statement
+
+    from nomenklatura.store.redb import RedbStore, build
+
+    dataset = Dataset.make({"name": "live"})
+    path = tmp_path / "source.redb"
+    build(
+        path,
+        [
+            Statement(
+                key,
+                "name",
+                "Company",
+                "Acme Wireless" if key != "d" else "Totally Different",
+                "live",
+            )
+            for key in "abcd"
+        ],
+    )
+    store = RedbStore(dataset, resolver.linker, path)
+    seen = []
+
+    def accept(resolver, left, right, score):
+        seen.append(
+            {
+                s.entity_id
+                for e in (left, right)
+                for s in e.statements
+                if s.prop == "name"
+            }
+        )
+        return 1.0
+
+    work = tmp_path / "work"
+    try:
+        xref(
+            resolver,
+            db_session,
+            store,
+            work,
+            blocker_options={"backend": "native"},
+            heuristic=accept,
+            auto_threshold=0.9,
+        )
+        assert seen == [{"a", "b"}, {"a", "b", "c"}]
+        assert resolver.get_judgement("a", "c") == Judgement.POSITIVE
+        assert list(work.iterdir()) == []
+    finally:
+        store.close()
+
+
+def test_native_xref_limit_and_skips(index_path, db_session, resolver):
+    dataset = Dataset.make({"name": "test"})
+    store = MemoryStore(dataset, resolver.linker)
+    with store.writer() as writer:
+        for key in "abcd":
+            e = StatementEntity(dataset, {"id": key, "schema": "Company"})
+            e.add("name", "Acme Wireless" if key != "d" else "Totally Different")
+            writer.add_entity(e)
+    resolver.decide("a", "b", Judgement.NEGATIVE)
+    for _ in range(2):
+        xref(
+            resolver,
+            db_session,
+            store,
+            index_path,
+            blocker_options={"backend": "native", "max_candidates": 2},
+            limit=1,
+            min_threshold=0.0,
+        )
+        pairs = [{a, b} for a, b, _ in resolver.get_candidates()]
+        assert pairs == [{"a", "c"}]

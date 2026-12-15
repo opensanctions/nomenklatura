@@ -3,6 +3,7 @@ use redb::{
     Database, MultimapTableDefinition, ReadableDatabase, ReadableMultimapTable, ReadableTable,
     ReadableTableMetadata, TableDefinition,
 };
+use std::cmp::Reverse;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::io::{Error, ErrorKind};
 use std::path::Path;
@@ -281,6 +282,56 @@ impl BlockerIndex {
             .map(|item| Ok(item?.1.value().0.to_owned()))
             .collect()
     }
+    /// Keep only the best unordered pairs across both directed shortlists.
+    /// The intersection and both masses use lexical term order, so reciprocal
+    /// hits have the same score. Once evicted, a pair cannot re-enter the top K.
+    pub fn top_pairs(
+        &mut self,
+        max_pairs: usize,
+        budget: usize,
+        limit: usize,
+    ) -> Result<Vec<(String, String, f64)>> {
+        if max_pairs == 0 || budget == 0 || limit == 0 {
+            return Ok(vec![]);
+        }
+        let count = self.stats()?["entities"];
+        let mut best = BTreeSet::new();
+        for start in (0..count).step_by(512) {
+            let queries: Vec<Entity> = self
+                .ids(u32::try_from(start)?, 512)?
+                .into_iter()
+                .map(|id| (id, String::new(), vec![]))
+                .collect();
+            let lists = self.search(&queries, true, budget, limit)?;
+            for ((source, _, _), matches) in queries.into_iter().zip(lists) {
+                for (target, score) in matches {
+                    // Nonnegative finite scores sort in the same order as their bits.
+                    let rank = Reverse(score.to_bits());
+                    let (left, right) = if source > target {
+                        (&source, &target)
+                    } else {
+                        (&target, &source)
+                    };
+                    if best.len() == max_pairs
+                        && best
+                            .last()
+                            .is_some_and(|(r, a, b)| (rank, left, right) >= (*r, a, b))
+                    {
+                        continue;
+                    }
+                    best.insert((rank, left.clone(), right.clone()));
+                    if best.len() > max_pairs {
+                        best.pop_last();
+                    }
+                }
+            }
+        }
+        Ok(best
+            .into_iter()
+            .map(|(Reverse(bits), a, b)| (a, b, f64::from_bits(bits)))
+            .collect())
+    }
+
     pub fn search(
         &mut self,
         queries: &[Entity],

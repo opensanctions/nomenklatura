@@ -49,6 +49,20 @@ def xref(
     blocker_options: dict[str, Any] | None = None,
     user: str | None = None,
 ) -> None:
+    """Suggest duplicates, optionally using blocker_options={"backend": "native"}.
+
+    Native retrieval ranks neighbours by IDF-weighted cosine similarity.
+    Its posting_budget and max_candidates apply per entity. Both backends
+    offer at most limit * limit_factor raw pairs to live resolution.
+    """
+    options = dict(blocker_options or {})
+    backend = options.pop("backend", "duckdb")
+    if backend not in ("duckdb", "native"):
+        raise ValueError(f"Unknown xref blocker backend: {backend}")
+    if backend == "native" and not scored and auto_threshold is not None:
+        raise ValueError("Native xref auto-merge requires ER scoring")
+    if limit <= 0 or limit_factor <= 0:
+        return
     log.info(
         "Begin xref: %r, resolver: %s, limit: %d, patience: %d",
         store,
@@ -63,8 +77,7 @@ def xref(
     session.checkpoint()
     linker = resolver.linker
     view = store.default_view(external=external)
-    index = Index(view, index_dir, options=blocker_options or {})
-    index.build()
+    index = None
     max_pairs = limit * limit_factor
     # Patience is measured over scored pairs, not raw blocker ranks: pairs
     # skipped as already-decided are nearly free to pass over, and in mature
@@ -75,10 +88,17 @@ def xref(
         scores: list[float] = []
         suggested = 0
         idx = 0
-        pairs = index.pairs(max_pairs=max_pairs)
-        for idx, ((left_id_, right_id_), score) in enumerate(pairs):
-            if idx % 1000 == 0 and idx > 0:
-                _print_stats(idx, suggested, scores)
+        if backend == "duckdb":
+            index = Index(view, index_dir, options=options)
+            index.build()
+            pairs = index.pairs(max_pairs=max_pairs)
+        else:
+            from nomenklatura.blocker.native import xref_pairs
+
+            pairs = xref_pairs(view, index_dir, max_pairs, **options)
+        for idx, ((left_id_, right_id_), score) in enumerate(pairs, start=1):
+            if idx > 1 and (idx - 1) % 1000 == 0:
+                _print_stats(idx - 1, suggested, scores)
 
             if idx > max_pairs:
                 log.info("Reached maximum number of pairs to consider.")
@@ -89,9 +109,6 @@ def xref(
                     "No suggestions in the last %d scored pairs, stopping.", patience
                 )
                 break
-
-            if suggested % 10000 == 0 and suggested > 0:
-                session.checkpoint()
 
             left_id = linker.get_canonical(left_id_.id)
             right_id = linker.get_canonical(right_id_.id)
@@ -154,12 +171,15 @@ def xref(
 
             resolver.suggest(left.id, right.id, score, user=user)
 
+            suggested += 1
             if suggested >= limit:
                 break
-            suggested += 1
+            if suggested % 10000 == 0:
+                session.checkpoint()
         _print_stats(idx, suggested, scores)
         session.checkpoint()
     except KeyboardInterrupt:
         log.info("User cancelled, xref will end gracefully.")
     finally:
-        index.close()
+        if index is not None:
+            index.close()
