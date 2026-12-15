@@ -59,7 +59,7 @@ def run(args):
                 batch = subjects[p : p + 512]
                 fn = i.search_batch if args.subjects else i.neighbours_batch
                 t = perf_counter()
-                results = fn(batch, args.budget, 50)
+                results = fn(batch, args.budget, 50, args.ranking)
                 elapsed += perf_counter() - t
                 if delay is None:
                     delay = perf_counter() - begin
@@ -82,6 +82,7 @@ def run(args):
                 json.dumps(
                     dict(
                         counters,
+                        ranking=args.ranking,
                         returned=total,
                         budget=args.budget,
                         cache=args.cache,
@@ -139,6 +140,7 @@ if __name__ == "__main__":
     parser.add_argument("--reference", type=Path)
     parser.add_argument("--output", type=Path)
     parser.add_argument("--cache", type=int, default=256)
+    parser.add_argument("--ranking", default="cosine")
     parser.add_argument("--budget", type=int, default=100)
     parser.add_argument("--sample", type=int)
     parser.add_argument("--repeat", type=int, default=1)
