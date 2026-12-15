@@ -1,0 +1,95 @@
+"""Experimental, opt-in FtM adapter for the frozen redb retrieval index."""
+
+import csv
+from collections.abc import Iterable, Iterator
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+from followthemoney import StatementEntity, model
+
+from nomenklatura import duck
+from nomenklatura._core import BlockerIndex
+from nomenklatura.blocker.index import BlockingMatches, batched
+from nomenklatura.blocker.tokenizer import tokenize_entity
+from nomenklatura.resolver import Identifier
+
+Row = tuple[str, str, list[tuple[str, str]]]
+
+
+def rows(entities: Iterable[StatementEntity]) -> Iterator[Row]:
+    for entity in entities:
+        if entity.id is not None and entity.schema.matchable:
+            terms = {(field, token[:40]) for field, token in tokenize_entity(entity)}
+            yield entity.id, entity.schema.name, sorted(terms)
+
+
+def build(path: Path, entities: Iterable[StatementEntity]) -> None:
+    compatibility = [
+        (s.name, t.name)
+        for s in model.matchable_schemata()
+        for t in s.matchable_schemata
+    ]
+    index = BlockerIndex.create(path, compatibility)
+    try:
+        for batch in batched(rows(entities), 5000):
+            index.add_batch(list(batch))
+        index.finalize()
+    finally:
+        index.close()
+
+
+def match_entities(
+    index: BlockerIndex,
+    subjects: Iterable[StatementEntity],
+    posting_budget: int = 100,
+    limit: int = 50,
+) -> Iterator[tuple[Identifier, BlockingMatches]]:
+    """Include empty groups so callers can handle direct ID matches separately."""
+    for batch in batched(rows(subjects), 512):
+        results = index.search_batch(list(batch), posting_budget, limit)
+        for (sid, _, _), matches in zip(batch, results, strict=True):
+            yield (
+                Identifier.get(sid),
+                [(Identifier.get(tid), score) for tid, score in matches],
+            )
+
+
+def write_pairs(
+    index: BlockerIndex, output: Path, posting_budget: int = 100, limit: int = 50
+) -> None:
+    """Union both directions after retrieval. Missing ranks mean one-sided hits."""
+    if output.exists():
+        raise FileExistsError(output)
+    with TemporaryDirectory(dir=output.parent) as tmp:
+        path = Path(tmp) / "directed.csv"
+        with path.open("w", newline="", encoding="utf-8") as fh:
+            writer = csv.writer(fh)
+            writer.writerow(["subject", "target", "pos", "score"])
+            for start in range(0, index.stats()["entities"], 512):
+                ids = index.ids(start, 512)
+                results = index.neighbours_batch(ids, posting_budget, limit)
+                for subject, matches in zip(ids, results, strict=True):
+                    writer.writerows(
+                        (subject, target, pos, score)
+                        for pos, (target, score) in enumerate(matches, 1)
+                    )
+        with duck.connect(
+            memory_mb=256, threads=1, temp_directory=Path(tmp) / "spill"
+        ) as db:
+            db.read_csv(
+                str(path),
+                columns={
+                    "subject": "VARCHAR",
+                    "target": "VARCHAR",
+                    "pos": "INTEGER",
+                    "score": "DOUBLE",
+                },
+            ).create_view("directed")
+            db.execute(
+                """COPY (SELECT greatest(subject,target) AS left_id,least(subject,target) AS right_id,
+                max(score) AS score,min(pos) filter(where subject>target) AS left_rank,
+                min(pos) filter(where subject<target) AS right_rank
+                FROM directed GROUP BY 1,2 ORDER BY score DESC,left_id,right_id)
+                TO ? (FORMAT PARQUET)""",
+                [str(output)],
+            )
