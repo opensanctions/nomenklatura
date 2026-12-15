@@ -140,61 +140,61 @@ def _replay(stack, db, queue, entities, labels, output, merge, limit):
     counts = Counter()
     reached = set()
     config = DefaultAlgorithm.default_config()
-    offset = 0
+    if queue.suffix == ".csv":
+        ranked = csv.reader(stack.enter_context(queue.open()))
+        rows = ((a, b, n) for n, (a, b, _) in enumerate(ranked, 1))
+    else:
+        results = db.execute("FROM read_parquet(?)", [str(queue)])
+        rows = (
+            row for batch in iter(lambda: results.fetchmany(5000), []) for row in batch
+        )
     with output.open("x", newline="") as fh:
         out = csv.writer(fh)
         out.writerow(["left_id", "right_id", "rank", "score", "history"])
-        while counts["calls"] < limit:
-            batch = db.execute(
-                "FROM read_parquet(?) LIMIT 5000 OFFSET ?", [str(queue), offset]
-            ).fetchall()
-            if not batch:
+        for a, b, n in rows:
+            if counts["calls"] >= limit:
                 break
-            offset += len(batch)
-            for a, b, n in batch:
-                if counts["calls"] >= limit:
-                    break
-                counts["visited"] += 1
-                x, y = (
-                    resolver.linker.get_canonical(a),
-                    resolver.linker.get_canonical(b),
-                )
-                if x == y or not resolver.linker.check_candidate(x, y):
-                    counts["decided"] += 1
-                    continue
-                left, right = store.get_entity(x), store.get_entity(y)
-                if (
-                    left is None
-                    or right is None
-                    or not left.schema.can_match(right.schema)
-                    or (left.external and right.external)
-                ):
-                    counts["ineligible"] += 1
-                    continue
-                score = DefaultAlgorithm.compare(left, right, config).score
-                counts["calls"] += 1
-                ca, cb = clusters.get(a, a), clusters.get(b, b)
-                history = (
-                    "positive"
-                    if ca == cb
-                    else "negative"
-                    if tuple(sorted((ca, cb))) in negatives
-                    else "unknown"
-                )
-                counts[history] += 1
-                out.writerow([a, b, n, score, history])
-                if score >= 0.01:
-                    counts["suggestions"] += 1
-                    if history == "positive":
-                        reached.add(ca)
-                        if merge:
-                            resolver.decide(
-                                x, y, Judgement.POSITIVE, score=score, user="offline"
-                            )
-                            # Subsequent lookups read the resolver directly.
-                            counts["merges"] += 1
-                if counts["calls"] % 5000 == 0:
-                    print(counts, round(perf_counter() - start, 1), flush=True)
+            counts["visited"] += 1
+            x, y = (
+                resolver.linker.get_canonical(a),
+                resolver.linker.get_canonical(b),
+            )
+            if x == y or not resolver.linker.check_candidate(x, y):
+                counts["decided"] += 1
+                continue
+            left, right = store.get_entity(x), store.get_entity(y)
+            if (
+                left is None
+                or right is None
+                or not left.schema.can_match(right.schema)
+                or (left.external and right.external)
+            ):
+                counts["ineligible"] += 1
+                continue
+            score = DefaultAlgorithm.compare(left, right, config).score
+            counts["calls"] += 1
+            ca, cb = clusters.get(a, a), clusters.get(b, b)
+            history = (
+                "positive"
+                if ca == cb
+                else "negative"
+                if tuple(sorted((ca, cb))) in negatives
+                else "unknown"
+            )
+            counts[history] += 1
+            out.writerow([a, b, n, score, history])
+            if score >= 0.01:
+                counts["suggestions"] += 1
+                if history == "positive":
+                    reached.add(ca)
+                    if merge:
+                        resolver.decide(
+                            x, y, Judgement.POSITIVE, score=score, user="offline"
+                        )
+                        # Subsequent lookups read the resolver directly.
+                        counts["merges"] += 1
+            if counts["calls"] % 5000 == 0:
+                print(counts, round(perf_counter() - start, 1), flush=True)
     counts["clusters"] = len(reached)
     stats = dict(counts, seconds=round(perf_counter() - start, 2))
     output.with_suffix(".json").write_text(json.dumps(stats, indent=2))
@@ -212,6 +212,9 @@ def main():
     ap.add_argument("--labels", type=Path)
     ap.add_argument(
         "--entities", type=Path, help="Use a .redb path for the native store"
+    )
+    ap.add_argument(
+        "--ranked", type=Path, help="Native ranked CSV of left ID, right ID and score"
     )
     ap.add_argument("--queue", choices=["global", "unseen"])
     ap.add_argument("--merge", action="store_true")
@@ -235,15 +238,15 @@ def main():
         args.work.mkdir(exist_ok=False)
         prepare(db, args.pairs, args.work)
         return
-    if not args.queue or not args.labels:
-        ap.error("Replay requires --queue and --labels")
-    name = args.queue + ("-merge" if args.merge else "-control")
+    if bool(args.queue) == bool(args.ranked) or not args.labels:
+        ap.error("Replay requires --labels and either --queue or --ranked")
+    name = (args.queue or args.ranked.stem) + ("-merge" if args.merge else "-control")
     if entities.suffix == ".redb":
         name += "-redb"
     try:
         replay(
             db,
-            args.work / (args.queue + ".parquet"),
+            args.ranked or args.work / (args.queue + ".parquet"),
             entities,
             args.labels,
             args.work / (name + ".csv"),

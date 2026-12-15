@@ -57,12 +57,16 @@ def main():
                 "common_source",
                 "address_pair",
                 "same_city_only",
+                "sparse",
             ]
         )
         for n, r in enumerate(csv.DictReader(src), 1):
             if not args.all and r["history"] != "unknown":
                 continue
             a, b = (evidence(db, r[k]) for k in ("left_id", "right_id"))
+            sparse = any(
+                len(set(p) - {"id", "_schemas", "_sources"}) <= 2 for p in (a, b)
+            )
             name = bool((a["name"] | a["alias"]) & (b["name"] | b["alias"]))
             shared = [k for k in identifiers if a[k] & b[k]]
             x, y = ({v for v in p["birthDate"] if len(v) == 10} for p in (a, b))
@@ -103,6 +107,7 @@ def main():
                     overlap,
                     addresses,
                     city_only,
+                    sparse,
                 ]
             )
     db.close()
