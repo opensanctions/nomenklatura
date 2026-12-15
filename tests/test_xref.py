@@ -204,7 +204,7 @@ def test_native_xref_live_queue(tmp_path, db_session, resolver):
             db_session,
             store,
             work,
-            blocker_options={"backend": "native"},
+            blocker_options={"backend": "native", "ranking": "normalized"},
             heuristic=accept,
             auto_threshold=0.9,
         )
@@ -236,3 +236,46 @@ def test_native_xref_limit_and_skips(index_path, db_session, resolver):
         )
         pairs = [{a, b} for a, b, _ in resolver.get_candidates()]
         assert pairs == [{"a", "c"}]
+
+
+def test_xref_invalid_ranking_options(tmp_path, db_session, resolver):
+    import pytest
+
+    store = MemoryStore(Dataset.make({"name": "test"}), resolver.linker)
+    for options, message in [
+        ({"backend": "native", "ranking": "idf"}, "ER scoring"),
+        ({"backend": "native", "ranking": "unknown"}, "ER scoring"),
+        ({"backend": "duckdb", "ranking": "normalized"}, "native blocker"),
+    ]:
+        with pytest.raises(ValueError, match=message):
+            xref(
+                resolver,
+                db_session,
+                store,
+                tmp_path,
+                scored=False,
+                blocker_options=options,
+            )
+
+
+def test_xref_cli_native_options(tmp_path, monkeypatch):
+    from click.testing import CliRunner
+
+    from nomenklatura.cli import cli
+
+    path = tmp_path / "input.ftm.json"
+    path.write_text("")
+    runner = CliRunner()
+    args = ["xref", str(path), "--data-path", str(tmp_path), "--ranking", "saturated"]
+    assert runner.invoke(cli, args).exit_code == 2
+    args += ["--blocker", "native"]
+    assert runner.invoke(cli, [*args, "--unscored"]).exit_code == 2
+    options = {}
+
+    def capture(*args, **kwargs):
+        options.update(kwargs["blocker_options"])
+
+    monkeypatch.setattr("nomenklatura.cli.run_xref", capture)
+    result = runner.invoke(cli, args)
+    assert result.exit_code == 0, (result.exception, result.output)
+    assert options == {"backend": "native", "ranking": "saturated"}

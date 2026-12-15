@@ -51,7 +51,7 @@ def xref(
 ) -> None:
     """Suggest duplicates, optionally using blocker_options={"backend": "native"}.
 
-    Native retrieval ranks neighbours by IDF-weighted cosine similarity.
+    Native retrieval ranks neighbours using the selected ranking strategy.
     Its posting_budget and max_candidates apply per entity. Both backends
     offer at most limit * limit_factor raw pairs to live resolution.
     """
@@ -59,6 +59,14 @@ def xref(
     backend = options.pop("backend", "duckdb")
     if backend not in ("duckdb", "native"):
         raise ValueError(f"Unknown xref blocker backend: {backend}")
+    if backend == "duckdb" and "ranking" in options:
+        raise ValueError("ranking requires the native blocker")
+    if (
+        backend == "native"
+        and not scored
+        and options.get("ranking", "cosine") != "cosine"
+    ):
+        raise ValueError("Information-based blocker rankings require ER scoring")
     if backend == "native" and not scored and auto_threshold is not None:
         raise ValueError("Native xref auto-merge requires ER scoring")
     if limit <= 0 or limit_factor <= 0:
