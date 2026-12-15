@@ -16,7 +16,7 @@ from followthemoney import Dataset, Statement
 
 from nomenklatura import Judgement
 from nomenklatura.db import make_session
-from nomenklatura.matching import DefaultAlgorithm
+from nomenklatura.matching import DedupeAlgorithm, DefaultAlgorithm, get_algorithm
 from nomenklatura.resolver import Resolver
 from nomenklatura.store.base import Store
 
@@ -112,12 +112,14 @@ class ReplayStore(Store):
         return self.assemble(statements)
 
 
-def replay(db, queue, entities, labels, output, merge, limit):
+def replay(db, queue, entities, labels, output, merge, limit, algorithm):
     with ExitStack() as stack:
-        return _replay(stack, db, queue, entities, labels, output, merge, limit)
+        return _replay(
+            stack, db, queue, entities, labels, output, merge, limit, algorithm
+        )
 
 
-def _replay(stack, db, queue, entities, labels, output, merge, limit):
+def _replay(stack, db, queue, entities, labels, output, merge, limit, algorithm):
     start = perf_counter()
     session = make_session("sqlite:///:memory:")
     resolver = Resolver(session, create=True)
@@ -139,7 +141,7 @@ def _replay(stack, db, queue, entities, labels, output, merge, limit):
         negatives = set(map(tuple, csv.reader(fh)))
     counts = Counter()
     reached = set()
-    config = DefaultAlgorithm.default_config()
+    config = algorithm.default_config()
     if queue.suffix == ".csv":
         ranked = csv.reader(stack.enter_context(queue.open()))
         rows = ((a, b, n) for n, (a, b, _) in enumerate(ranked, 1))
@@ -171,7 +173,7 @@ def _replay(stack, db, queue, entities, labels, output, merge, limit):
             ):
                 counts["ineligible"] += 1
                 continue
-            score = DefaultAlgorithm.compare(left, right, config).score
+            score = algorithm.compare(left, right, config).score
             counts["calls"] += 1
             ca, cb = clusters.get(a, a), clusters.get(b, b)
             history = (
@@ -196,7 +198,9 @@ def _replay(stack, db, queue, entities, labels, output, merge, limit):
             if counts["calls"] % 5000 == 0:
                 print(counts, round(perf_counter() - start, 1), flush=True)
     counts["clusters"] = len(reached)
-    stats = dict(counts, seconds=round(perf_counter() - start, 2))
+    stats = dict(
+        counts, algorithm=algorithm.NAME, seconds=round(perf_counter() - start, 2)
+    )
     output.with_suffix(".json").write_text(json.dumps(stats, indent=2))
     print(stats)
 
@@ -219,7 +223,15 @@ def main():
     ap.add_argument("--queue", choices=["global", "unseen"])
     ap.add_argument("--merge", action="store_true")
     ap.add_argument("--limit", type=int, default=50000)
+    ap.add_argument(
+        "--algorithm",
+        choices=[DefaultAlgorithm.NAME, DedupeAlgorithm.NAME],
+        default=DefaultAlgorithm.NAME,
+        help="Use er-unstable to match the xref CLI",
+    )
     args = ap.parse_args()
+    algorithm = get_algorithm(args.algorithm)
+    assert algorithm is not None
     if args.redb and args.entities and args.entities.suffix != ".redb":
         ap.error("--redb requires an --entities path ending in .redb")
     entities = args.entities or args.work / (
@@ -252,6 +264,7 @@ def main():
             args.work / (name + ".csv"),
             args.merge,
             args.limit,
+            algorithm,
         )
     finally:
         db.close()

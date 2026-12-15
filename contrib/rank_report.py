@@ -50,20 +50,26 @@ if __name__ == "__main__":
     args = parser.parse_args()
     with args.audit.open() as fh:
         rows = list(csv.DictReader(fh))
-    for mode in ("scored", "review"):
-        if mode == "review":
-            rows = sorted(
-                (r for r in rows if float(r["er_score"]) >= 0.01),
-                key=lambda r: (-float(r["er_score"]), r["left_id"], r["right_id"]),
-            )
+    suggestions = [r for r in rows if float(r["er_score"]) >= 0.01]
+    review = sorted(
+        suggestions,
+        key=lambda r: (-float(r["er_score"]), r["left_id"], r["right_id"]),
+    )
+    # xref stops once it has enough suggestions. Ranking the entire run
+    # for review can expose very different pairs at the same budget.
+    for mode, items in (
+        ("scored", rows),
+        ("suggested", suggestions),
+        ("review", review),
+    ):
         for budget in (1000, 5000, 10000, 50000):
             print(
                 json.dumps(
                     dict(
                         mode=mode,
                         budget=budget,
-                        actual=min(len(rows), budget),
-                        **summarize(rows, budget),
+                        actual=min(len(items), budget),
+                        **summarize(items, budget),
                     )
                 )
             )
