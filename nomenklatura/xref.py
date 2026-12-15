@@ -58,6 +58,10 @@ def xref(
     )
     if config is None:
         config = ScoringConfig.defaults()
+    # Materialize the store and build the frozen blocker from the same graph.
+    resolver.load_into_memory()
+    session.checkpoint()
+    linker = resolver.linker
     view = store.default_view(external=external)
     index = Index(view, index_dir, options=blocker_options or {})
     index.build()
@@ -71,9 +75,6 @@ def xref(
         scores: list[float] = []
         suggested = 0
         idx = 0
-        resolver.load_into_memory()
-        # Release the load transaction before the in-memory scan.
-        session.checkpoint()
         pairs = index.pairs(max_pairs=max_pairs)
         for idx, ((left_id_, right_id_), score) in enumerate(pairs):
             if idx % 1000 == 0 and idx > 0:
@@ -92,9 +93,9 @@ def xref(
             if suggested % 10000 == 0 and suggested > 0:
                 session.checkpoint()
 
-            left_id = resolver.get_canonical(left_id_.id)
-            right_id = resolver.get_canonical(right_id_.id)
-            if not resolver.check_candidate(left_id, right_id):
+            left_id = linker.get_canonical(left_id_.id)
+            right_id = linker.get_canonical(right_id_.id)
+            if not linker.check_candidate(left_id, right_id):
                 continue
 
             left = view.get_entity(left_id)

@@ -106,7 +106,7 @@ def test_xref_skips_external_pairs(
     """Two entities that are made up entirely of external statements must not be
     suggested against each other, but each must still be compared to real data."""
     dataset = Dataset.make({"name": "external_pairs"})
-    store = MemoryStore(dataset, resolver)
+    store = MemoryStore(dataset, resolver.linker)
     with store.writer() as writer:
         entities = (("ext-1", True), ("ext-2", True), ("int-1", False))
         for entity_id, external in entities:
@@ -121,3 +121,43 @@ def test_xref_skips_external_pairs(
     assert frozenset(("ext-1", "ext-2")) not in pairs
     assert frozenset(("int-1", "ext-1")) in pairs
     assert frozenset(("int-1", "ext-2")) in pairs
+
+
+def test_xref_live_decisions(tmp_path, db_session, resolver, monkeypatch):
+    """A fixed queue must see new transitive exclusions immediately after a merge."""
+    from nomenklatura.resolver import Identifier
+
+    dataset = Dataset.make({"name": "live"})
+    store = MemoryStore(dataset, resolver.linker)
+    with store.writer() as writer:
+        for key in ("a", "b", "c", "d"):
+            entity = StatementEntity(dataset, {"id": key, "schema": "Company"})
+            entity.add("name", key)
+            writer.add_entity(entity)
+
+    # A second resolver records a decision after this store was constructed.
+    other = Resolver(db_session)
+    other.decide("a", "c", Judgement.NEGATIVE)
+    db_session.checkpoint()
+    assert resolver.check_candidate("a", "c")
+
+    class FrozenIndex:
+        def __init__(self, view, *args, **kwargs):
+            assert view.store.linker is resolver.linker
+            assert not resolver.linker.check_candidate("a", "c")
+
+        def build(self):
+            pass
+
+        def pairs(self, max_pairs):
+            for a, b in [("a", "b"), ("b", "c"), ("b", "d")]:
+                yield (Identifier.get(a), Identifier.get(b)), 1.0
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr("nomenklatura.xref.Index", FrozenIndex)
+    xref(resolver, db_session, store, tmp_path, scored=False, auto_threshold=0.5)
+    assert resolver.get_judgement("b", "c") == Judgement.NEGATIVE
+    assert resolver.get_judgement("a", "d") == Judgement.POSITIVE
+    assert resolver.get_canonical("a") == resolver.get_canonical("b")

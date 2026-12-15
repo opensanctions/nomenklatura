@@ -46,14 +46,14 @@ class DedupeState(Generic[DS, SE]):
         self.left = None
         self.right = None
         for left_id, right_id, score in self.resolver.get_candidates():
-            left_id = self.resolver.get_canonical(left_id)
-            right_id = self.resolver.get_canonical(right_id)
+            left_id = self.resolver.linker.get_canonical(left_id)
+            right_id = self.resolver.linker.get_canonical(right_id)
             if (left_id, right_id) in self.ignore:
                 continue
             if score is None:
                 self.ignore.add((left_id, right_id))
                 continue
-            if not self.resolver.check_candidate(left_id, right_id):
+            if not self.resolver.linker.check_candidate(left_id, right_id):
                 self.ignore.add((left_id, right_id))
                 continue
             self.left = self.view.get_entity(left_id)

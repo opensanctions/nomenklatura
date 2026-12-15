@@ -69,7 +69,7 @@ def match(
             for match in enricher.match_wrapped(entity):
                 if entity.id is None or match.id is None:
                     continue
-                if not resolver.check_candidate(entity.id, match.id):
+                if not resolver.linker.check_candidate(entity.id, match.id):
                     continue
                 if not entity.schema.can_match(match.schema):
                     continue
@@ -77,7 +77,7 @@ def match(
                 log.info("Match [%s]: %.2f -> %s", entity, result.score, match)
                 resolver.suggest(entity.id, match.id, result.score)
                 match.datasets.add(enricher.dataset.name)
-                match = resolver.apply(match)
+                match = resolver.linker.apply(match)
                 yield match
         except EnrichmentException:
             log.exception("Failed to match: %r" % entity)
@@ -96,14 +96,14 @@ def enrich(
             for match in enricher.match_wrapped(entity):
                 if entity.id is None or match.id is None:
                     continue
-                judgement = resolver.get_judgement(match.id, entity.id)
+                judgement = resolver.linker.get_judgement(match.id, entity.id)
                 if judgement != Judgement.POSITIVE:
                     continue
 
                 log.info("Enrich [%s]: %r", entity, match)
                 for adjacent in enricher.expand_wrapped(entity, match):
                     adjacent.datasets.add(enricher.dataset.name)
-                    adjacent = resolver.apply(adjacent)
+                    adjacent = resolver.linker.apply(adjacent)
                     yield adjacent
         except EnrichmentException:
             log.exception("Failed to enrich: %r" % entity)

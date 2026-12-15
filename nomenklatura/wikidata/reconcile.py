@@ -220,7 +220,7 @@ def iter_persons(
             session.checkpoint()
         if not entity.schema.is_a("Person") or entity.id is None:
             continue
-        current = resolver.get_canonical(entity.id)
+        current = resolver.linker.get_canonical(entity.id)
         linked = current if is_qid(current) else entity_qid(entity)
         if linked is not None:
             item = client.fetch_item(linked)
@@ -233,7 +233,7 @@ def iter_persons(
         ):
             if cand_item.id is None:
                 continue
-            if not resolver.check_candidate(current, cand_item.id):
+            if not resolver.linker.check_candidate(current, cand_item.id):
                 continue
             candidates.append((cand_item, score, proxy))
         yield entity, None, candidates
