@@ -24,6 +24,7 @@ from followthemoney.statement import (
     write_statements,
 )
 
+from nomenklatura.blocker.native import RANKINGS
 from nomenklatura.cache import Cache
 from nomenklatura.db import Session, make_session
 from nomenklatura.enrich import Enricher, enrich, make_enricher, match
@@ -83,6 +84,17 @@ def cli() -> None:
 @click.option("-a", "--auto-threshold", type=click.FLOAT, default=None)
 @click.option("-l", "--limit", type=click.INT, default=5000)
 @click.option("--algorithm", default=DedupeAlgorithm.NAME)
+@click.option(
+    "--blocker",
+    type=click.Choice(["duckdb", "native"]),
+    default="duckdb",
+    show_default=True,
+)
+@click.option(
+    "--ranking",
+    type=click.Choice(RANKINGS),
+    help="Native candidate ranking before ER scoring.",
+)
 @click.option("--scored/--unscored", is_flag=True, type=click.BOOL, default=True)
 @click.option(
     "-f",
@@ -109,7 +121,22 @@ def xref_file(
     clear: bool = False,
     focus: tuple[str, ...] = (),
     discount_internal: float = 1.0,
+    blocker: str = "duckdb",
+    ranking: str | None = None,
 ) -> None:
+    options = {"backend": blocker}
+    if ranking is not None:
+        if blocker != "native":
+            raise click.UsageError("--ranking requires --blocker native")
+        options["ranking"] = ranking
+    if (
+        blocker == "native"
+        and not scored
+        and (auto_threshold is not None or ranking not in (None, "cosine"))
+    ):
+        raise click.UsageError(
+            "Use --scored for automatic merges or information ranking"
+        )
     with make_session() as session:
         resolver = Resolver[Entity](session, create=True)
         resolver.load_into_memory()
@@ -135,6 +162,7 @@ def xref_file(
             limit=limit,
             focus_datasets=set(focus),
             discount_internal=discount_internal,
+            blocker_options=options,
         )
         log.info("Xref complete in: %r", resolver)
 

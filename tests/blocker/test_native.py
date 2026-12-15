@@ -145,3 +145,104 @@ def test_top_pairs_bounded_union(tmp_path: Path):
             assert index.top_pairs(10, posting_budget=2) == []
         finally:
             index.close()
+
+
+@pytest.mark.parametrize("ranking", ["cosine", "idf", "saturated", "normalized"])
+def test_ranking_arithmetic(tmp_path, ranking):
+    from math import log, sqrt
+
+    from nomenklatura.blocker.native import open_index
+
+    # Three name representations with different frequencies, plus a date.
+    n, part, symbol, date = ("name", "n"), ("np", "p"), ("sy", "s"), ("date", "d")
+    a = [n, part, symbol, date]
+    b = [*a, ("country", "q")]
+    rows = [
+        ("a", "Person", a + [n]),
+        ("b", "Person", b),
+        ("c", "Person", [n, symbol]),
+        ("d", "Person", [n]),
+        ("e", "Person", []),
+    ]
+    rare, mid, common = log(5 / 2), log(5 / 3), log(5 / 4)
+    shared = 2 * rare + mid + common
+    cosine = shared / sqrt(shared * (shared + log(5)))
+    saturated = 2 * rare + mid / 2 + common / 3
+    expected = {
+        "cosine": cosine,
+        "idf": shared,
+        "saturated": saturated,
+        "normalized": saturated * cosine**0.25,
+    }[ranking]
+    for i, order in enumerate((rows, rows[::-1])):
+        path = tmp_path / f"order-{i}.redb"
+        idx = BlockerIndex.create(path, [("Person", "Person")])
+        try:
+            for row in order:
+                idx.add_batch([row])
+            idx.finalize()
+            before = idx.top_pairs(20, ranking=ranking)
+        finally:
+            idx.close()
+        with open_index(path, memory=8) as reader:
+            assert reader.top_pairs(20, ranking=ranking) == before
+            assert len(before) == 6
+            assert before[0] == ("b", "a", pytest.approx(expected))
+            if i == 0:
+                reference = before
+            else:
+                assert before == reference
+            left, right, empty = reader.neighbours_batch(
+                ["a", "b", "e"], ranking=ranking
+            )
+            assert dict(left)["b"] == dict(right)["a"] == before[0][2]
+            assert empty == []
+            assert reader.search_batch([("a", "Person", a)], ranking=ranking) == [left]
+            assert reader.neighbours_batch(["a"], ranking=ranking) == [left]
+        with pytest.raises(ValueError, match="closed"):
+            reader.stats()
+
+
+def test_rank_before_truncation(tmp_path):
+    idx = BlockerIndex.create(tmp_path / "sparse.redb", [("Person", "Person")])
+    try:
+        # The sparse exact match has little information. Extra fields lower
+        # cosine for the stronger pair but leave its shared evidence intact.
+        idx.add_batch(
+            [(k, "Person", [("np", "x")]) for k in ("a", "b")]
+            + [
+                ("c", "Person", [("np", "y"), ("date", "d")]),
+                ("d", "Person", [("np", "y"), ("date", "d"), ("np", "extra")]),
+            ]
+        )
+        idx.finalize()
+        assert idx.top_pairs(1)[0][:2] == ("b", "a")
+        for ranking in ("idf", "saturated", "normalized"):
+            assert idx.top_pairs(1, ranking=ranking)[0][:2] == ("d", "c")
+        with pytest.raises(ValueError, match="ranking"):
+            idx.top_pairs(10, ranking="typo")
+    finally:
+        idx.close()
+
+
+def test_snapshot_build_failure_and_reuse(tmp_path):
+    from nomenklatura.blocker.native import open_index
+
+    path = tmp_path / "target.redb"
+
+    def broken():
+        raise RuntimeError("interrupted stream")
+        yield
+
+    with pytest.raises(RuntimeError, match="interrupted stream"):
+        build(path, broken())
+    assert not path.exists()
+    build(path, [])
+    with pytest.raises(OSError):
+        build(path, [])
+    with open_index(path, memory=8) as index:
+        assert index.top_pairs(100) == []
+        assert index.search_batch([("q", "Company", [])]) == [[]]
+        with pytest.raises(ValueError, match="ranking"):
+            list(match_entities(index, [], ranking="typo"))
+        assert list(match_entities(index, [])) == []
