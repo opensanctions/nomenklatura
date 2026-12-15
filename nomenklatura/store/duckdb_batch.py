@@ -181,11 +181,13 @@ class DuckDBBatchView(View[DS, SE]):
             os.unlink(fh.name)
 
         names = sorted(self.dataset_names)
-        # The dataset names are bound as one list rather than as an IN list:
-        # DuckDB rewrites a long IN list into a hash join and pushes it into
-        # every branch of a union relation, and a union over hundreds of
-        # files then holds hundreds of hash tables at once.
-        where = "list_contains($names, s.dataset)"
+        # When `relation` is a UNION of many SELECTs, the filters can be pushed into
+        # each SELECT. IN and list_contains on a large array can result in a hash join
+        # requiring a fixed amount of memory per SELECT which adds up in an export store
+        # of a large collection. `list_position` currently doesn't result in this hash
+        # join memory bloat. It's also faster than `list_contains` even when `relation`
+        # is not a giant UNION.
+        where = "list_position($names, s.dataset) IS NOT NULL"
         if self.external is False:
             where += " AND NOT s.external"
         # Resolve into an unsorted staging table, then sort that into the
