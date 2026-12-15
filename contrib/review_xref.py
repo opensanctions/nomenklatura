@@ -1,4 +1,4 @@
-"""Inspect unjudged suggestions against raw evidence in a packed replay store."""
+"""Inspect xref suggestions against raw evidence in a packed replay store."""
 
 import csv
 import json
@@ -11,7 +11,8 @@ from pathlib import Path
 def evidence(db, key):
     props = defaultdict(set)
     for (row,) in db.execute("SELECT payload FROM entities WHERE id=?", (key,)):
-        prop, _, value, dataset, *_ = json.loads(row)
+        prop, schema, value, dataset, *_ = json.loads(row)
+        props["_schemas"].add(schema)
         props[prop].add(" ".join(value.casefold().split()))
         props["_sources"].add(dataset)
     return props
@@ -22,6 +23,9 @@ def main():
     parser.add_argument("entities", type=Path)
     parser.add_argument("pairs", type=Path)
     parser.add_argument("output", type=Path)
+    parser.add_argument(
+        "--all", action="store_true", help="Include every pair regardless of judgement"
+    )
     args = parser.parse_args()
     db = sqlite3.connect(args.entities.resolve().as_uri() + "?mode=ro", uri=True)
     identifiers = (
@@ -51,10 +55,12 @@ def main():
                 "full_dob",
                 "shared_address",
                 "common_source",
+                "address_pair",
+                "same_city_only",
             ]
         )
         for n, r in enumerate(csv.DictReader(src), 1):
-            if r["history"] != "unknown":
+            if not args.all and r["history"] != "unknown":
                 continue
             a, b = (evidence(db, r[k]) for k in ("left_id", "right_id"))
             name = bool((a["name"] | a["alias"]) & (b["name"] | b["alias"]))
@@ -63,7 +69,18 @@ def main():
             dob = "missing" if not x or not y else "same" if x & y else "conflict"
             address = any(a[k] & b[k] for k in ("address", "full"))
             overlap = bool(a["_sources"] & b["_sources"])
-            counts["unknown"] += 1
+            addresses = "Address" in (a["_schemas"] & b["_schemas"])
+            city_only = (
+                addresses
+                and bool(a["city"] & b["city"])
+                and all(
+                    p["full"] == p["city"] and not (p["street"] or p["postalCode"])
+                    for p in (a, b)
+                )
+            )
+            counts["pairs"] += 1
+            counts["address_pair"] += addresses
+            counts["same_city_only"] += city_only
             counts["name"] += name
             counts["id"] += bool(shared)
             counts["name_and_id_or_dob"] += name and (bool(shared) or dob == "same")
@@ -84,6 +101,8 @@ def main():
                     dob,
                     address,
                     overlap,
+                    addresses,
+                    city_only,
                 ]
             )
     db.close()
