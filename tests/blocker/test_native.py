@@ -246,3 +246,35 @@ def test_snapshot_build_failure_and_reuse(tmp_path):
         with pytest.raises(ValueError, match="ranking"):
             list(match_entities(index, [], ranking="typo"))
         assert list(match_entities(index, [])) == []
+
+
+def test_enrichment_default_and_cosine_fallback(tmp_path, monkeypatch):
+    from nomenklatura.blocker import native
+
+    path = tmp_path / "direction.redb"
+    builder = BlockerIndex.create(path, [("Person", "Person")])
+    name, date = ("np", "x"), ("date", "d")
+    try:
+        # The shorter target wins on cosine alone. Independent evidence
+        # outweighs the longer target's additional details in directed search.
+        builder.add_batch(
+            [
+                ("short", "Person", [name]),
+                ("long", "Person", [name, date] + [("wd", str(i)) for i in range(10)]),
+                ("empty", "Person", []),
+            ]
+        )
+        builder.finalize()
+    finally:
+        builder.close()
+    monkeypatch.setattr(native, "rows", iter)
+    subjects = [("subject", "Person", [name, date]), ("no-terms", "Person", [])]
+    with native.open_index(path, memory=8) as idx:
+        inferred = list(native.match_entities(idx, iter(subjects), limit=1))
+        assert inferred == list(
+            native.match_entities(idx, subjects, limit=1, ranking="normalized")
+        )
+        assert inferred[0][1][0][0].id == "long"
+        assert inferred[1][1] == []
+        old = list(native.match_entities(idx, subjects, limit=1, ranking="cosine"))
+        assert old[0][1][0][0].id == "short"
