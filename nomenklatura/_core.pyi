@@ -36,6 +36,9 @@ class BlockerIndex:
     def search_batch(
         self, subjects: list[IndexRow], posting_budget: int = 100, limit: int = 50
     ) -> list[list[tuple[str, float]]]: ...
+    def top_pairs(
+        self, max_pairs: int, posting_budget: int = 100, limit: int = 50
+    ) -> list[tuple[str, str, float]]: ...
     def neighbours_batch(
         self, ids: list[str], posting_budget: int = 100, limit: int = 50
     ) -> list[list[tuple[str, float]]]: ...

@@ -125,3 +125,23 @@ def test_replay_reads_merged_entities(resolver):
     assert set(store.get_entity(merged.id).get("name")) == {"Alpha", "Beta"}
     assert store.get_entity("c").get("parent") == [merged.id]
     db.close()
+
+
+def test_top_pairs_bounded_union(tmp_path: Path):
+    # Three identical records plus a background document for nonzero IDF.
+    # With one neighbour per record, a-b is reciprocal and a-c is one-sided.
+    rows = [
+        (key, "Person", [("np", "shared" if key != "d" else "other")]) for key in "abcd"
+    ]
+    for n, order in enumerate([rows, rows[::-1]]):
+        index = BlockerIndex.create(tmp_path / f"union{n}.redb", [("Person", "Person")])
+        try:
+            index.add_batch(order)
+            index.finalize()
+            expected = [("b", "a", 1.0), ("c", "a", 1.0), ("c", "b", 1.0)]
+            for k in (0, 1, 2, 3, 10):
+                assert index.top_pairs(k) == expected[:k]
+            assert index.top_pairs(10, limit=1) == expected[:2]
+            assert index.top_pairs(10, posting_budget=2) == []
+        finally:
+            index.close()

@@ -1,17 +1,22 @@
 """Experimental, opt-in FtM adapter for the frozen redb retrieval index."""
 
 import csv
+import logging
 from collections.abc import Iterable, Iterator
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from followthemoney import StatementEntity, model
+from followthemoney import DS, SE, StatementEntity, model
+from rigour.reset import reset_caches
 
 from nomenklatura import duck
 from nomenklatura._core import BlockerIndex
 from nomenklatura.blocker.index import BlockingMatches, batched
 from nomenklatura.blocker.tokenizer import tokenize_entity
 from nomenklatura.resolver import Identifier
+from nomenklatura.store.base import View
+
+log = logging.getLogger(__name__)
 
 Row = tuple[str, str, list[tuple[str, str]]]
 
@@ -52,6 +57,34 @@ def match_entities(
                 Identifier.get(sid),
                 [(Identifier.get(tid), score) for tid, score in matches],
             )
+
+
+def xref_pairs(
+    view: View[DS, SE],
+    index_dir: Path,
+    max_pairs: int,
+    *,
+    posting_budget: int = 100,
+    max_candidates: int = 50,
+    memory: int = 64,
+) -> Iterator[tuple[tuple[Identifier, Identifier], float]]:
+    """Freeze a bounded queue and release the entire index before scoring."""
+    if min(posting_budget, max_candidates, memory) <= 0:
+        raise ValueError("posting_budget, max_candidates and memory must be positive")
+    index_dir.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(dir=index_dir) as work:
+        path = Path(work) / "blocker.redb"
+        schemata = list(model.matchable_schemata())
+        build(path, view.entities(include_schemata=schemata))
+        reset_caches()
+        index = BlockerIndex.open(path, cache_mb=memory)
+        try:
+            pairs = index.top_pairs(max_pairs, posting_budget, max_candidates)
+            log.info("Native xref selected %d pairs: %s", len(pairs), index.stats())
+        finally:
+            index.close()
+    for left, right, score in pairs:
+        yield (Identifier.get(left), Identifier.get(right)), score
 
 
 def write_pairs(

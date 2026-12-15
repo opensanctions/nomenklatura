@@ -133,6 +133,18 @@ impl PyBlockerIndex {
         py.detach(|| i.search(&subjects, false, posting_budget, limit))
             .map_err(index_error)
     }
+    #[pyo3(signature=(max_pairs, posting_budget=100, limit=50))]
+    fn top_pairs(
+        &mut self,
+        py: Python<'_>,
+        max_pairs: usize,
+        posting_budget: usize,
+        limit: usize,
+    ) -> PyResult<Vec<(String, String, f64)>> {
+        let index = self.inner()?;
+        py.detach(|| index.top_pairs(max_pairs, posting_budget, limit))
+            .map_err(index_error)
+    }
     #[pyo3(signature=(ids,posting_budget=100,limit=50))]
     fn neighbours_batch(
         &mut self,
