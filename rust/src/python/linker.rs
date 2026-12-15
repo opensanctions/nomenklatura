@@ -56,8 +56,8 @@ impl Pool {
 
 #[pyclass(name = "ClusterIndex", module = "nomenklatura._core")]
 pub(super) struct ClusterIndex {
-    pool: Py<Pool>,
-    clusters: Clusters,
+    pub(super) pool: Py<Pool>,
+    pub(super) clusters: Clusters,
     decisions: Judgements,
 }
 
