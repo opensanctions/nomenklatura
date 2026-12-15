@@ -1,3 +1,42 @@
+from os import PathLike
+
+EntityRow = tuple[
+    str,
+    str,
+    str,
+    str,
+    str | None,
+    str | None,
+    str | None,
+    bool,
+    str,
+    str | None,
+    str | None,
+    bool,
+]
+
+class EntityIndex:
+    """Immutable raw entities, indexed by source, schema and raw reference."""
+    @staticmethod
+    def create(
+        path: str | PathLike[str], pool: IdentifierPool | None = None
+    ) -> EntityIndex: ...
+    @staticmethod
+    def open(
+        path: str | PathLike[str], pool: IdentifierPool | None = None
+    ) -> EntityIndex: ...
+    def add_batch(self, records: list[tuple[str, list[EntityRow]]]) -> None: ...
+    def finalize(self) -> None: ...
+    def get_many(self, ids: list[str]) -> list[list[EntityRow] | None]: ...
+    def page(
+        self,
+        start: int,
+        limit: int,
+        schema: str | None = None,
+        target: str | None = None,
+    ) -> list[tuple[int, str]]: ...
+    def close(self) -> None: ...
+
 class IdentifierPool:
     """Append-only integer IDs, valid within this pool's lifetime."""
     def __len__(self) -> int: ...
