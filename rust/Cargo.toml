@@ -1,0 +1,22 @@
+[package]
+name = "nomenklatura-core"
+description = "Native indexing primitives for Nomenklatura"
+version = "4.18.2"
+edition = "2024"
+rust-version = "1.90"
+license = "MIT"
+publish = false
+
+[lib]
+name = "nomenklatura_core"
+crate-type = ["cdylib", "rlib"]
+
+[features]
+# Only Maturin needs the Python bindings and the extension linker flags.
+python = ["dep:pyo3"]
+
+[dependencies]
+hashbrown = { version = "0.17", default-features = false }
+pyo3 = { version = "0.30", optional = true }
+redb = "5"
+tempfile = "3"

@@ -82,6 +82,21 @@ We're keen for any contributions, bug fixes and feature suggestions, please use 
 
 Nomenklatura is currently developed thanks to a Prototypefund grant for [OpenSanctions](https://opensanctions.org). Previous iterations of the package were developed with support from [Knight-Mozilla OpenNews](http://opennews.org) and the [Open Knowledge Foundation Labs](http://okfnlabs.org).
 
+### Developing the Rust extension
+
+Source builds need Python 3.11+ and Rust 1.90+ with Cargo. In an activated
+virtual environment, install the package and its development dependencies.
+
+```bash
+python -m pip install -e '.[dev]'
+make develop-debug
+make check
+```
+
+Maturin builds `nomenklatura._core` from `rust/`. Rebuild after changing Rust
+code. Use `make rust-test` for standalone Rust tests and `make rust-fmt` to
+format the sources. Use `make develop` for optimized builds before timing.
+
 ### Releasing
 
 ```bash
