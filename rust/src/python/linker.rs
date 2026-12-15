@@ -7,7 +7,7 @@ use std::collections::HashMap;
 
 #[pyclass(name = "IdentifierPool", module = "nomenklatura._core")]
 #[derive(Default)]
-pub(super) struct Pool(pub(super) IdentifierPool);
+pub(crate) struct Pool(pub(crate) IdentifierPool);
 
 #[pymethods]
 impl Pool {
@@ -55,9 +55,9 @@ impl Pool {
 }
 
 #[pyclass(name = "ClusterIndex", module = "nomenklatura._core")]
-pub(super) struct ClusterIndex {
-    pub(super) pool: Py<Pool>,
-    pub(super) clusters: Clusters,
+pub(crate) struct ClusterIndex {
+    pub(crate) pool: Py<Pool>,
+    pub(crate) clusters: Clusters,
     decisions: Judgements,
 }
 
