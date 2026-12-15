@@ -64,7 +64,31 @@ Later on, the following might be added:
 
 ### Resolver graph
 
-The key implementation detail of nomenklatura is the `Resolver`, a graph structure that manages user decisions regarding entity identity. Edges are `Judgements` of whether two entity IDs are the same, not the same, or undecided. The resolver implements an algorithm for computing connected components, which can the be used to find the best available ID for a cluster of entities. It can also be used to evaluate transitive judgements, e.g. if A <> B, and B = C, then we don't need to ask if A = C.
+The Python `Resolver` writes judgements, history and suggestions to SQL.
+Its `linker` property exposes a live Rust index of positive clusters and
+negative or unsure decisions. Pass this handle wherever a store expects a
+`Linker`. Keep the resolver for writes.
+
+```python
+from nomenklatura import Resolver
+from nomenklatura.db import make_session
+
+with make_session() as session:
+    resolver = Resolver(session, create=True)
+    resolver.load_into_memory()
+    linker = resolver.linker
+    canonical = linker.get_canonical("a")
+    eligible = linker.check_candidate("a", "b")
+```
+
+A successful decision updates the same handle immediately. After a rollback
+of pending decisions the next read reloads the graph. Use
+`resolver.load_into_memory()` to pick up commits from other sessions.
+Materialized store views still need their own updates after a merge.
+
+For an independent positive-only export snapshot, use `resolver.get_linker()`
+or `resolver.get_linker(backend="native")`. See the
+[native linker measurements](plans/native-resolver.md).
 
 ## Reading
 

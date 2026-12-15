@@ -1,17 +1,11 @@
-#
-# The in-memory state (the cluster linker and the blocker cache) is a pure
-# function of the table: write methods only touch the DB, then call
-# _update_from_db to refresh. Don't mutate the indexes directly.
-#
 import getpass
 import logging
 from collections.abc import Generator, Iterable
 from datetime import timedelta
-from typing import Any
+from typing import Any, Generic, Literal
 
-from followthemoney import SE, Statement, registry
+from followthemoney import SE, Statement, ValueEntity
 from followthemoney.util import PathLike
-from rigour.ids.wikidata import is_qid
 from rigour.time import utc_now
 from sqlalchemy import (
     Column,
@@ -32,6 +26,12 @@ from nomenklatura.judgement import Judgement
 from nomenklatura.resolver.edge import Edge
 from nomenklatura.resolver.identifier import Identifier, Pair, StrIdent
 from nomenklatura.resolver.linker import Linker
+from nomenklatura.resolver.native import (
+    DecisionRow,
+    IdentifierPool,
+    LiveLinker,
+    NativeLinker,
+)
 
 log = logging.getLogger(__name__)
 
@@ -40,7 +40,7 @@ def timestamp() -> str:
     return utc_now().isoformat()[:28]
 
 
-class Resolver(Linker[SE]):
+class Resolver(Generic[SE]):
     """Store judgements about which entities are the same and derive a canonical
     identifier for each cluster of merged entities.
 
@@ -57,13 +57,12 @@ class Resolver(Linker[SE]):
         session: Session,
         create: bool = False,
         table_name: str = "resolver",
+        *,
+        pool: IdentifierPool | None = None,
     ) -> None:
         self._session = session
-        # The initial load only needs active edges.
-        self._max_ts: str | None = None
-        # Suggestions remain in the table; hot reads use these derived indexes.
-        self._linker: Linker[SE] = Linker({})
-        self._blockers: dict[tuple[str, str], Judgement] = {}
+        self._linker = LiveLinker[SE](pool)
+        self._loaded = False
 
         unique_kw: dict[str, Any] = {"unique": True}
         if session.is_sqlite:
@@ -99,101 +98,68 @@ class Resolver(Linker[SE]):
         if create:
             session.create(self._table)
 
-    def _index_row(self, target: str, source: str, judgement: Judgement) -> None:
-        """Fold a live database row into the in-memory indexes."""
-        if judgement == Judgement.POSITIVE:
-            self._linker.add(source, target)
-        elif judgement in (Judgement.NEGATIVE, Judgement.UNSURE):
-            self._blockers[(target, source)] = judgement
+    @property
+    def linker(self) -> LiveLinker[SE]:
+        """The same handle survives all reloads, merges and splits."""
+        return self._linker
 
-    def _load_all(self) -> None:
-        """Rebuild both indexes from scratch over every live edge."""
-        self._linker = Linker({})
-        self._blockers = {}
-        max_ts: str | None = None
-        stmt = select(
-            self._table.c.target,
-            self._table.c.source,
-            self._table.c.judgement,
-            self._table.c.created_at,
-        ).where(self._table.c.deleted_at.is_(None))
-        cursor = self._session.execute(stmt)
-        while batch := cursor.fetchmany(10000):
-            for row in batch:
-                target, source, judgement_, created_at = row
-                if created_at is not None:
-                    if max_ts is None or created_at > max_ts:
-                        max_ts = created_at
-                self._index_row(target, source, Judgement(judgement_))
-        cursor.close()
-        self._max_ts = max_ts
-
-    def _update_from_db(self) -> None:
-        """Apply this session's recent writes to the indexes.
-
-        Removing a positive edge may split a cluster and requires a full rebuild.
-        Use ``load_into_memory`` to pick up writes from other sessions.
-        """
-        if self._max_ts is None:
-            self._load_all()
-            return
-        stmt = select(
-            self._table.c.target,
-            self._table.c.source,
-            self._table.c.judgement,
-            self._table.c.created_at,
-            self._table.c.deleted_at,
-        ).where(
-            or_(
-                self._table.c.created_at >= self._max_ts,
-                self._table.c.deleted_at >= self._max_ts,
-            )
-        )
-        cursor = self._session.execute(stmt)
-        max_ts = self._max_ts
-        needs_rebuild = False
-        while batch := cursor.fetchmany(10000):
-            for row in batch:
-                target, source, judgement_, created_at, deleted_at = row
-                judgement = Judgement(judgement_)
-                if created_at is not None and created_at > max_ts:
-                    max_ts = created_at
-                if deleted_at is not None:
-                    max_ts = max(max_ts, deleted_at)
-                    if judgement == Judgement.POSITIVE:
-                        needs_rebuild = True
-                    else:
-                        self._blockers.pop((target, source), None)
-                else:
-                    self._index_row(target, source, judgement)
-        cursor.close()
-        if needs_rebuild:
-            self._load_all()
-        else:
-            self._max_ts = max_ts
+    def _invalidate(self) -> None:
+        # Never open SQL transactions during rollback or session teardown.
+        self._loaded = False
+        self.linker._invalidate(self.load_into_memory)
 
     def load_into_memory(self) -> None:
-        """Load the in-memory indexes from the database.
-
-        Call this to pick up database writes made by another session. A full
-        rebuild is required because commit order can differ from write order.
-        """
-        self._load_all()
-
-    def get_linker(self) -> Linker[SE]:
-        """Return a linker object that can be used to resolve entities.
-        This is less memory-consuming than the full resolver object.
-        """
-        linker: Linker[SE] = Linker({})
-        stmt = self._table.select()
-        stmt = stmt.where(self._table.c.judgement == Judgement.POSITIVE.value)
-        stmt = stmt.where(self._table.c.deleted_at.is_(None))
-        stmt.order_by(self._table.c.created_at.asc())
+        """Atomically refresh the live graph, including other sessions' commits."""
+        table = self._table.c
+        stmt = (
+            select(table.target, table.source, table.judgement)
+            .where(
+                table.deleted_at.is_(None),
+                table.judgement != Judgement.NO_JUDGEMENT.value,
+            )
+            .execution_options(yield_per=4096)
+        )
         cursor = self._session.execute(stmt)
-        while batch := cursor.fetchmany(20000):
-            for row in batch:
+        try:
+            self.linker._replace((a, b, Judgement(label)) for a, b, label in cursor)
+            self._session.on_rollback(self._invalidate, observed=True)
+            self._loaded = True
+        finally:
+            cursor.close()
+
+    def _refresh_after_write(self) -> None:
+        self._session.on_rollback(self._invalidate)
+        self.load_into_memory()
+
+    def get_linker(
+        self,
+        *,
+        backend: Literal["python", "native"] = "python",
+        pool: IdentifierPool | None = None,
+    ) -> Linker[SE]:
+        """Load a snapshot of positive clusters, optionally sharing native IDs.
+
+        Each snapshot has independent cluster membership, even with a shared pool.
+        """
+        linker: Linker[SE]
+        if backend == "native":
+            linker = NativeLinker(pool)
+        elif backend == "python" and pool is None:
+            linker = Linker({})
+        else:
+            raise ValueError(
+                "Choose 'python' or 'native'. Only 'native' accepts a pool."
+            )
+        table = self._table.c
+        stmt = select(table.source, table.target).where(
+            table.judgement == Judgement.POSITIVE.value, table.deleted_at.is_(None)
+        )
+        cursor = self._session.execute(stmt.execution_options(yield_per=4096))
+        try:
+            for row in cursor:
                 linker.add(row.source, row.target)
-        cursor.close()
+        finally:
+            cursor.close()
         return linker
 
     def get_edge(self, left_id: StrIdent, right_id: StrIdent) -> Edge | None:
@@ -207,36 +173,36 @@ class Resolver(Linker[SE]):
             return None
         return Edge.from_dict(row._mapping)
 
+    # Compatibility for callers that previously used Resolver as a Linker.
     def connected(self, node: Identifier) -> set[Identifier]:
-        return self._linker.connected(node)
+        return self.linker.connected(node)
+
+    def connected_ids(self, entity_id: str) -> tuple[str, ...]:
+        return self.linker.connected_ids(entity_id)
 
     def get_canonical(self, entity_id: str) -> str:
-        """Return the canonical identifier for the given entity ID."""
-        node = Identifier.get(entity_id)
-        max_ = max(self.connected(node))
-        if max_.canonical:
-            return max_.id
-        return node.id
+        return self.linker.get_canonical(entity_id)
 
     def canonicals(self) -> Generator[Identifier, None, None]:
-        """Return all the canonical cluster identifiers."""
-        return self._linker.canonicals()
+        return self.linker.canonicals()
 
     def mappings(self) -> Generator[tuple[str, str], None, None]:
-        return self._linker.mappings()
+        return self.linker.mappings()
 
     def get_referents(self, canonical_id: str, canonicals: bool = True) -> set[str]:
-        """Get all the non-canonical entity identifiers which refer to a given
-        canonical identifier."""
-        node = Identifier.get(canonical_id)
-        referents: set[str] = set()
-        for connected in self.connected(node):
-            if not canonicals and connected.canonical:
-                continue
-            if connected == node:
-                continue
-            referents.add(connected.id)
-        return referents
+        return self.linker.get_referents(canonical_id, canonicals)
+
+    def apply(self, proxy: SE) -> SE:
+        return self.linker.apply(proxy)
+
+    def apply_stream(self, proxy: ValueEntity) -> ValueEntity:
+        return self.linker.apply_stream(proxy)
+
+    def apply_properties(self, proxy: SE) -> SE:
+        return self.linker.apply_properties(proxy)
+
+    def apply_statement(self, stmt: Statement) -> Statement:
+        return self.linker.apply_statement(stmt)
 
     def get_resolved_edge(self, left_id: StrIdent, right_id: StrIdent) -> Edge | None:
         """
@@ -255,38 +221,10 @@ class Resolver(Linker[SE]):
         return None
 
     def get_judgement(self, entity_id: StrIdent, other_id: StrIdent) -> Judgement:
-        """Get the existing decision between two entities with dedupe factored in."""
-        entity = str(entity_id)
-        other = str(other_id)
-        if entity == other:
-            return Judgement.POSITIVE
-        entity_connected = self._linker.connected_ids(entity)
-        if other in entity_connected:
-            return Judgement.POSITIVE
-        # Check QIDs after connected because we sometimes insert an edge to say
-        # one QID is canonical for another. Not common but important.
-        if is_qid(entity) and is_qid(other):
-            return Judgement.NEGATIVE
-
-        # Any blocking (negative/unsure) edge spanning the two clusters decides
-        # the pair. A positive edge can't span them — it would have merged the
-        # clusters above — so only blockers remain to check.
-        other_connected = self._linker.connected_ids(other)
-        for e in entity_connected:
-            for o in other_connected:
-                judgement = self._blockers.get((e, o))
-                if judgement is None:
-                    judgement = self._blockers.get((o, e))
-                if judgement is not None:
-                    return judgement
-
-        return Judgement.NO_JUDGEMENT
+        return self.linker.get_judgement(entity_id, other_id)
 
     def check_candidate(self, left: StrIdent, right: StrIdent) -> bool:
-        """Check if the two IDs could be merged, i.e. if there's no existing
-        judgement."""
-        judgement = self.get_judgement(left, right)
-        return judgement == Judgement.NO_JUDGEMENT
+        return self.linker.check_candidate(left, right)
 
     def get_judgements(self, limit: int | None = None) -> Generator[Edge, None, None]:
         """Get most recently updated edges other than NO_JUDGEMENT."""
@@ -357,47 +295,39 @@ class Resolver(Linker[SE]):
         user: str | None = None,
         score: float | None = None,
     ) -> Identifier:
-        result = self._decide(left_id, right_id, judgement, user=user, score=score)
-        # Suggestions are not indexed in memory.
-        if judgement != Judgement.NO_JUDGEMENT:
-            self._update_from_db()
-        return result
-
-    def _decide(
-        self,
-        left_id: StrIdent,
-        right_id: StrIdent,
-        judgement: Judgement,
-        user: str | None = None,
-        score: float | None = None,
-    ) -> Identifier:
-        """Write a judgement without refreshing the indexes.
-
-        Used recursively so ``decide`` can refresh once after canonicalisation.
-        """
-        edge = self.get_edge(left_id, right_id)
-        if edge is None:
-            edge = Edge(left_id, right_id, judgement=judgement)
-
-        # Canonicalise positive matches, i.e. make both identifiers refer to a
-        # canonical identifier, instead of making a direct link.
+        """Write a decision, then publish the resulting changes to the live linker."""
+        if not self._loaded:
+            self.load_into_memory()
+        previous = self.get_edge(left_id, right_id)
+        edge = previous or Edge(left_id, right_id)
+        was_positive = edge.judgement == Judgement.POSITIVE
+        changes: list[DecisionRow] = []
+        target = edge.target
+        writes = [edge]
         if judgement == Judgement.POSITIVE:
-            connected = set(self.connected(edge.target))
-            connected.update(self.connected(edge.source))
-            target = max(connected)
-            if not target.canonical:
-                canonical = Identifier.make()
+            # Give an otherwise source-only component a fresh public canonical.
+            left = self.get_canonical(edge.source.id)
+            right = self.get_canonical(edge.target.id)
+            if not (Identifier.get(left).canonical or Identifier.get(right).canonical):
+                target = Identifier.make()
                 self._remove_edge(edge)
-                self._decide(edge.source, canonical, judgement=judgement, user=user)
-                self._decide(edge.target, canonical, judgement=judgement, user=user)
-                return canonical
+                changes.append((edge.target.id, edge.source.id, Judgement.NO_JUDGEMENT))
+                writes = [Edge(edge.source, target), Edge(edge.target, target)]
 
-        edge.judgement = judgement
-        edge.created_at = timestamp()
-        edge.user = user or getpass.getuser()
-        edge.score = score or edge.score
-        self._register(edge)
-        return edge.target
+        for row in writes:
+            row.judgement = judgement
+            row.created_at = timestamp()
+            row.user = user or getpass.getuser()
+            row.score = score or row.score
+            self._register(row)
+            changes.append((row.target.id, row.source.id, judgement))
+
+        self._session.on_rollback(self._invalidate)
+        if was_positive and (judgement != Judgement.POSITIVE or len(writes) > 1):
+            self.load_into_memory()
+        else:
+            self.linker._update(changes)
+        return target
 
     def _register(self, edge: Edge) -> None:
         """Write the edge to the table, superseding any live edge for the pair."""
@@ -441,7 +371,7 @@ class Resolver(Linker[SE]):
         """Remove all edges linking to the given node from the graph."""
         node = Identifier.get(node_id)
         self._remove_node(node)
-        self._update_from_db()
+        self._refresh_after_write()
 
     def rename_node(self, old_id: StrIdent, new_id: StrIdent) -> int:
         """Rewrite every live edge touching an identifier to its replacement.
@@ -479,7 +409,7 @@ class Resolver(Linker[SE]):
                 )
             )
             changed += 1
-        self._update_from_db()
+        self._refresh_after_write()
         return changed
 
     def explode(self, node_id: StrIdent) -> set[str]:
@@ -491,7 +421,7 @@ class Resolver(Linker[SE]):
         for part in self.connected(node):
             affected.add(str(part))
             self._remove_node(part)
-        self._update_from_db()
+        self._refresh_after_write()
         return affected
 
     def prune(
@@ -508,7 +438,7 @@ class Resolver(Linker[SE]):
         self._prune_noncanonical_targets()
         cutoff_ts = (utc_now() - cleanup_after).isoformat()[:28]
         self._prune_intermediate_merges(cutoff_ts)
-        self._update_from_db()
+        self._refresh_after_write()
 
     def _live_edges(self, *conditions: Any) -> list[Edge]:
         """Materialise the live edges matching the given column conditions."""
@@ -606,18 +536,6 @@ class Resolver(Linker[SE]):
             self._remove_edge(edge)
             removed.add(edge.key)
 
-    def apply_statement(self, stmt: Statement) -> Statement:
-        """Canonicalise Statement Entity IDs and ID values"""
-        if stmt.entity_id is not None:
-            stmt.canonical_id = self.get_canonical(stmt.entity_id)
-        if stmt.prop_type == registry.entity.name:
-            canon_value = self.get_canonical(stmt.value)
-            if canon_value != stmt.value:
-                if stmt.original_value is None:
-                    stmt.original_value = stmt.value
-                stmt = stmt.clone(value=canon_value)
-        return stmt
-
     def all_edges(
         self,
         include_deleted: bool = False,
@@ -652,7 +570,7 @@ class Resolver(Linker[SE]):
             if edge_count % 10000 == 0:
                 log.info("Loaded %s edges." % edge_count)
         log.info("Done. Loaded %s edges." % edge_count)
-        self._update_from_db()
+        self._refresh_after_write()
 
     def dump(self, path: PathLike) -> None:
         """Store the resolver adjacency list to a plain text JSON list.
