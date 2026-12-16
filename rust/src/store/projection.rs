@@ -1,18 +1,21 @@
 //! Walk one frozen view in schema order, once per canonical entity.
-use super::{ABSENT, EntityIndex, IdentifierPool, RECORDS, Result, SCHEMAS, Selection, invalid};
+use super::index::{RECORDS, SCHEMAS};
+use super::{EntityIndex, Selection};
+use crate::identifiers::IdentifierPool;
+use crate::{Result, invalid};
 use redb::{ReadableDatabase, ReadableTable};
 use std::collections::{BTreeSet, HashMap, HashSet};
 
-pub(crate) type Projected = (String, String, Vec<(String, String)>);
+pub type Projected = (String, String, Vec<(String, String)>);
 
-pub(crate) struct Projection {
+pub struct Projection {
     pub matchable: BTreeSet<String>,
     pub ancestors: HashMap<String, Vec<String>>,
     pub properties: HashSet<String>,
 }
 
 impl EntityIndex {
-    pub(crate) fn project(
+    pub fn project(
         &self,
         pool: &IdentifierPool,
         selection: &Selection<'_>,
@@ -43,12 +46,9 @@ impl EntityIndex {
                 let mut effective: Option<&str> = None;
                 let mut values = Vec::new();
                 for member in selection.clusters.members_or_self(first) {
-                    let Some(&local) = self.dict.local.get(member.index()) else {
+                    let Some(local) = self.dict.local_id(member) else {
                         continue;
                     };
-                    if local == ABSENT {
-                        continue;
-                    }
                     let Some(record) = records.get(local)? else {
                         continue;
                     };

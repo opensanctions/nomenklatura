@@ -1,6 +1,7 @@
 //! Live negative and unsure decisions are keyed by original endpoints.
 //! Unioning positive clusters therefore never rewrites blocking edges.
-use crate::linker::{Clusters, EntityId, IdentifierPool};
+use super::Clusters;
+use crate::identifiers::{EntityId, IdentifierPool};
 use std::collections::HashMap;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

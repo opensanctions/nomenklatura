@@ -1,6 +1,6 @@
-use super::projection::Projection;
-use super::{EntityIndex, Group, Row, Selection};
-use crate::python::{ClusterIndex, Pool, index_error, shared_pool};
+use super::{EntityIndex, Group, Projection, Row, Selection};
+use crate::linker::python::{ClusterIndex, Pool};
+use crate::python::index_error;
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -9,10 +9,23 @@ use std::path::PathBuf;
 #[pyclass(name = "EntityIndex", module = "nomenklatura._core")]
 pub(crate) struct PyEntityIndex {
     index: Option<EntityIndex>,
-    pub(crate) pool: Py<Pool>,
+    pool: Py<Pool>,
 }
 
 impl PyEntityIndex {
+    pub(crate) fn shared_pool<'py>(
+        &'py self,
+        py: Python<'py>,
+        linker: &ClusterIndex,
+    ) -> PyResult<PyRef<'py, Pool>> {
+        if !self.pool.is(&linker.pool) {
+            return Err(PyValueError::new_err(
+                "linker and store must share an identifier pool",
+            ));
+        }
+        Ok(self.pool.try_borrow(py)?)
+    }
+
     pub(crate) fn inner(&self) -> PyResult<&EntityIndex> {
         self.index
             .as_ref()
@@ -98,7 +111,7 @@ impl PyEntityIndex {
         properties: HashSet<String>,
         consume: Py<PyAny>,
     ) -> PyResult<()> {
-        let handle = shared_pool(py, self, linker)?;
+        let handle = self.shared_pool(py, linker)?;
         let names = &handle.0;
         let db = self.inner()?;
         let selection = Selection {
@@ -134,7 +147,7 @@ impl PyEntityIndex {
         external: bool,
         scope: Option<&[u8]>,
     ) -> PyResult<(Vec<Group>, usize)> {
-        let handle = shared_pool(py, self, linker)?;
+        let handle = self.shared_pool(py, linker)?;
         let names = &handle.0;
         let db = self.inner()?;
         let selection = Selection {

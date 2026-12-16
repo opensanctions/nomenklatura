@@ -1,5 +1,5 @@
-use crate::judgements::{Decision, Judgements};
-use crate::linker::{Clusters, IdentifierPool};
+use super::{Clusters, Decision, Judgements};
+use crate::identifiers::IdentifierPool;
 use pyo3::exceptions::{PyIndexError, PyOverflowError};
 use pyo3::prelude::*;
 use pyo3::types::{PySet, PyString, PyTuple};
