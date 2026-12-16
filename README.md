@@ -134,7 +134,12 @@ scores suggestions and drives automatic merges.
 
 Xref keeps a bounded queue of up to `limit * limit_factor` pairs. It releases
 the index before scoring, checks each pair against live resolver decisions
-and stops after `limit` suggestions.
+and stops after `limit` suggestions. For internal deduplication,
+`index.pairs(max_pairs)` now yields `(left_entity, right_entity, retrieval_score)`.
+The iterator reads each pair against the current graph so merges between
+yields are visible. The raw queue budget includes pairs skipped because
+of existing judgements. The [native tokenization experiment](plans/native-tokenization.md)
+uses this iterator with the frozen sanctions snapshot.
 
 ```python
 from contextlib import closing
