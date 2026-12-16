@@ -9,10 +9,11 @@ from typing import Generic, TypeVar
 from followthemoney import DS, SE, StatementEntity, model
 from rigour.reset import reset_caches
 
-from nomenklatura._core import BlockerIndex
+from nomenklatura._core import BlockerIndex, PairQueue
 from nomenklatura.blocker.tokenizer import tokenize_entity
-from nomenklatura.resolver import Identifier
+from nomenklatura.resolver import Identifier, LiveLinker, NativeLinker
 from nomenklatura.store.base import View
+from nomenklatura.store.redb import RedbView
 
 BlockingMatches = list[tuple[Identifier, float]]
 R = TypeVar("R")
@@ -33,10 +34,35 @@ def rows(
             yield entity.id, entity.schema.name, sorted(terms)
 
 
+def _token_metadata() -> tuple[
+    dict[str, tuple[bool, str, list[str], dict[str, str]]], list[tuple[str, str]]
+]:
+    """Compile the FtM model once for the experimental native index builder."""
+    from followthemoney.names import PART_TAG_PROPS, schema_type_tag
+
+    return (
+        {
+            s.name: (
+                s.matchable,
+                schema_type_tag(s).value,
+                sorted(s.names),
+                {
+                    p.name: p.type.name
+                    for p in s.properties.values()
+                    if p.matchable and p.type.name in {"name", "identifier", "date"}
+                },
+            )
+            for s in model.schemata.values()
+        },
+        [(p, t.value) for p, tags in PART_TAG_PROPS for t in tags],
+    )
+
+
 class Index(Generic[DS, SE]):
     """Own a frozen view's temporary index until close()."""
 
     def __init__(self, view: View[DS, SE], path: Path):
+        self.consumed = 0
         self.view = view
         self.path = path
         self._work: TemporaryDirectory[str] | None = None
@@ -71,17 +97,58 @@ class Index(Generic[DS, SE]):
     def stats(self) -> dict[str, int]:
         return self._reader.stats()
 
-    def pairs(
-        self, max_pairs: int
-    ) -> Iterator[tuple[tuple[Identifier, Identifier], float]]:
-        """Release the frozen snapshot before resolving and scoring the queue."""
+    def _queue(self, max_pairs: int) -> PairQueue:
         try:
-            pairs = self._reader.top_pairs(max_pairs)
+            return self._reader.queue(max_pairs)
         finally:
             self.close()
             reset_caches()
-        for left, right, score in pairs:
-            yield (Identifier.get(left), Identifier.get(right)), score
+
+    def pairs(
+        self, max_pairs: int, *, linker: LiveLinker[SE] | None = None
+    ) -> Iterator[tuple[SE, SE, float]]:
+        """Read from the current graph at each yield, in frozen blocker order."""
+        queue = self._queue(max_pairs)
+        yield from self._resolve(queue, linker)
+
+    def _resolve(
+        self, queue: PairQueue, linker: LiveLinker[SE] | None = None
+    ) -> Iterator[tuple[SE, SE, float]]:
+        view = self.view
+        graph = linker if linker is not None else view.store.linker
+        try:
+            if (
+                isinstance(view, RedbView)
+                and isinstance(graph, NativeLinker)
+                and graph is view.store.linker
+            ):
+                while pair := queue.read_pair(
+                    view.store.index,
+                    graph._index,
+                    isinstance(graph, LiveLinker),
+                    view.external,
+                    view._scope,
+                ):
+                    a, first, b, second, score = pair
+                    left = view.store._assemble_group(a, first)
+                    right = view.store._assemble_group(b, second)
+                    if left is not None and right is not None:
+                        self.consumed = queue.consumed
+                        yield left, right, score
+                return
+            for a, b, score in queue:
+                a, b = graph.get_canonical(a), graph.get_canonical(b)
+                if a == b or (
+                    isinstance(graph, LiveLinker)
+                    and not graph._index.check_candidate(a, b, False)
+                ):
+                    continue
+                left, right = view.get_entities_aligned([a, b])
+                if left is not None and right is not None:
+                    self.consumed = queue.consumed
+                    yield left, right, score
+        finally:
+            self.consumed = queue.consumed
 
     def match_entities(
         self, entities: Iterable[StatementEntity]

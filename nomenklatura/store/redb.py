@@ -178,7 +178,6 @@ class RedbStore(Store[DS, SE]):
         native = isinstance(linker, NativeLinker)
         if native and datasets is not None and scope is None:
             scope = self.index.scope(list(datasets))
-        assemble = self.assemble_resolved if native else self.assemble
         while batch := list(islice(source, 128)):
             while batch:
                 if isinstance(linker, NativeLinker):
@@ -193,29 +192,36 @@ class RedbStore(Store[DS, SE]):
                 else:
                     groups = self._python_groups(batch, datasets, external)
                 for canonical, group in zip(batch, groups, strict=False):
-                    statements = [
-                        Statement(
-                            raw,
-                            prop,
-                            schema,
-                            value,
-                            dataset,
-                            lang,
-                            original,
-                            first,
-                            is_external,
-                            key or None,
-                            canonical,
-                            last,
-                            origin,
-                        )
-                        for raw, rows in group
-                        for prop, schema, value, dataset, lang, original, first, is_external, key, last, origin, _ in rows
-                    ]
-                    entity = assemble(statements)
+                    entity = self._assemble_group(canonical, group)
                     if entity is not None:
                         yield entity
                 batch = batch[len(groups) :]
+
+    def _assemble_group(
+        self, canonical: str, group: list[tuple[str, list[EntityRow]]]
+    ) -> SE | None:
+        statements = [
+            Statement(
+                raw,
+                prop,
+                schema,
+                value,
+                dataset,
+                lang,
+                original,
+                first,
+                is_external,
+                key or None,
+                canonical,
+                last,
+                origin,
+            )
+            for raw, rows in group
+            for prop, schema, value, dataset, lang, original, first, is_external, key, last, origin, _ in rows
+        ]
+        if isinstance(self.linker, NativeLinker):
+            return self.assemble_resolved(statements)
+        return self.assemble(statements)
 
     def get_entity(
         self, id: str, *, datasets: set[str] | None = None, external: bool = False

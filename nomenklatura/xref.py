@@ -3,6 +3,7 @@ from collections.abc import Callable
 from pathlib import Path
 
 from followthemoney import DS, SE, Schema
+from rigour.ids.wikidata import is_qid
 
 from nomenklatura.blocker import Index
 from nomenklatura.db import Session
@@ -73,28 +74,22 @@ def xref(
 
     try:
         index.build()
-        pairs = index.pairs(max_pairs=max_pairs)
-        for idx, ((left_id_, right_id_), _) in enumerate(pairs, start=1):
-            if idx > 1 and (idx - 1) % 1000 == 0:
-                report(idx - 1)
-
-            if idx > max_pairs:
-                log.info("Reached maximum number of pairs to consider.")
-                break
-
+        for left, right, _ in index.pairs(max_pairs, linker=linker):
+            if index.consumed // 1000 > idx // 1000:
+                report(index.consumed)
+            idx = index.consumed
             if (count - last_suggested) > patience:
                 log.info(
                     "No suggestions in the last %d scored pairs, stopping.", patience
                 )
                 break
 
-            left_id = linker.get_canonical(left_id_.id)
-            right_id = linker.get_canonical(right_id_.id)
-            if not linker.check_candidate(left_id, right_id):
-                continue
-
-            left, right = view.get_entities_aligned([left_id, right_id])
-            if left is None or left.id is None or right is None or right.id is None:
+            left_id, right_id = left.id, right.id
+            if (
+                left_id is None
+                or right_id is None
+                or (is_qid(left_id) and is_qid(right_id))
+            ):
                 continue
 
             if not left.schema.can_match(right.schema):
@@ -149,14 +144,14 @@ def xref(
                 store.update(canonical.id)
                 continue
 
-            resolver.suggest(left.id, right.id, score, user=user)
+            resolver.suggest(left_id, right_id, score, user=user)
 
             suggested += 1
             if suggested >= limit:
                 break
             if suggested % 10000 == 0:
                 session.checkpoint()
-        report(idx)
+        report(index.consumed)
         session.checkpoint()
     except KeyboardInterrupt:
         log.info("User cancelled, xref will end gracefully.")

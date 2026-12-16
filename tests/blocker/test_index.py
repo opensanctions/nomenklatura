@@ -27,7 +27,7 @@ def test_index_lifecycle(index_path: Path, dstore: SimpleMemoryStore, monkeypatc
         index.build()
     pairs = list(index.pairs(10))
     assert len(pairs) == 10
-    assert len({key for key, score in pairs}) == 10
+    assert len({(a.id, b.id) for a, b, score in pairs}) == 10
     assert not list(index_path.iterdir())
     index.close()
 

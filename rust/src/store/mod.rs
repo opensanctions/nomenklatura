@@ -1,6 +1,8 @@
 //! Immutable source records. Persistent ordinals are translated to the current
 //! linker's pool on open. Neither canonical IDs nor resolved edges go on disk.
 
+mod projection;
+pub(crate) use projection::Projection;
 #[cfg(feature = "python")]
 pub(crate) mod python;
 
@@ -50,7 +52,7 @@ pub struct Selection<'a> {
 }
 
 impl Selection<'_> {
-    fn canonical<'a>(&self, pool: &'a IdentifierPool, key: &'a str) -> &'a str {
+    pub(crate) fn canonical<'a>(&self, pool: &'a IdentifierPool, key: &'a str) -> &'a str {
         if self.live {
             self.clusters.live_canonical(pool, key)
         } else {
@@ -65,6 +67,21 @@ struct Dictionary {
     local: Vec<u32>,
     shared: Vec<EntityId>,
     labels: IdentifierPool,
+}
+
+struct BorrowedRow<'a> {
+    prop: &'a str,
+    schema: &'a str,
+    dataset: &'a str,
+    value: &'a str,
+    reference: bool,
+    id: &'a str,
+    lang: Option<&'a str>,
+    original: Option<&'a str>,
+    first: Option<&'a str>,
+    external: bool,
+    last: Option<&'a str>,
+    origin: Option<&'a str>,
 }
 
 impl Dictionary {
@@ -150,20 +167,19 @@ impl Dictionary {
         Ok((bytes, schemas, targets))
     }
 
-    fn decode(
+    // Visit borrowed fields so a projection can skip allocation of provenance.
+    fn visit(
         &self,
         pool: &IdentifierPool,
         mut data: &[u8],
         selection: Option<&Selection<'_>>,
         discarded: &mut usize,
-    ) -> Result<Vec<Row>> {
-        let mut rows = Vec::new();
-        let label = |code: u32| -> Result<String> {
-            Ok(self
-                .labels
+        mut consume: impl FnMut(BorrowedRow<'_>) -> Result<()>,
+    ) -> Result<()> {
+        let label = |code: u32| {
+            self.labels
                 .resolve(code as usize)
-                .ok_or_else(|| invalid("bad label"))?
-                .to_owned())
+                .ok_or_else(|| invalid("bad label"))
         };
         while !data.is_empty() {
             let (prop, schema, dataset) =
@@ -193,6 +209,47 @@ impl Dictionary {
                 *discarded += 1;
                 continue;
             }
+            consume(BorrowedRow {
+                prop: label(prop)?,
+                schema: label(schema)?,
+                dataset: label(dataset)?,
+                value,
+                reference,
+                id,
+                lang,
+                original,
+                first,
+                external,
+                last,
+                origin,
+            })?;
+        }
+        Ok(())
+    }
+
+    fn decode(
+        &self,
+        pool: &IdentifierPool,
+        data: &[u8],
+        selection: Option<&Selection<'_>>,
+        discarded: &mut usize,
+    ) -> Result<Vec<Row>> {
+        let mut rows = Vec::new();
+        self.visit(pool, data, selection, discarded, |row| {
+            let BorrowedRow {
+                prop,
+                schema,
+                dataset,
+                value,
+                reference,
+                id,
+                lang,
+                original,
+                first,
+                external,
+                last,
+                origin,
+            } = row;
             let resolved = match selection {
                 Some(filter) if reference => filter.canonical(pool, value),
                 _ => value,
@@ -204,10 +261,10 @@ impl Dictionary {
                 (id, original)
             };
             rows.push((
-                label(prop)?,
-                label(schema)?,
+                prop.to_owned(),
+                schema.to_owned(),
                 resolved.to_owned(),
-                label(dataset)?,
+                dataset.to_owned(),
                 lang.map(str::to_owned),
                 original.map(str::to_owned),
                 first.map(str::to_owned),
@@ -217,7 +274,8 @@ impl Dictionary {
                 origin.map(str::to_owned),
                 reference,
             ));
-        }
+            Ok(())
+        })?;
         Ok(rows)
     }
 }

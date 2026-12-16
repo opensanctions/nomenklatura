@@ -1,7 +1,10 @@
 mod linker;
+mod pairs;
 use crate::blocker::{PostingIndex, SubjectTerm, Term};
+use crate::store::Selection;
 use crate::store::python::PyEntityIndex;
 pub(crate) use linker::{ClusterIndex, Pool};
+use pairs::PairQueue;
 use pyo3::exceptions::{PyOSError, PyValueError};
 use pyo3::prelude::*;
 use std::path::PathBuf;
@@ -61,6 +64,7 @@ impl PyPostingIndex {
 fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyPostingIndex>()?;
     m.add_class::<PyBlockerIndex>()?;
+    m.add_class::<PairQueue>()?;
     m.add_class::<PyEntityIndex>()?;
     m.add_class::<linker::Pool>()?;
     m.add_class::<linker::ClusterIndex>()
@@ -133,6 +137,41 @@ impl PyBlockerIndex {
         py.detach(|| i.search(&subjects, false, posting_budget, limit))
             .map_err(index_error)
     }
+    #[allow(clippy::too_many_arguments)]
+    fn _build_store(
+        &mut self,
+        py: Python<'_>,
+        store: &PyEntityIndex,
+        linker: &ClusterIndex,
+        live: bool,
+        external: bool,
+        scope: &[u8],
+        metadata: crate::tokenizer::Metadata,
+        parts: Vec<Key>,
+        experiments: Vec<String>,
+    ) -> PyResult<(f64, f64, f64)> {
+        let tokenizer = crate::tokenizer::Tokenizer::new(metadata, parts, experiments)
+            .map_err(PyValueError::new_err)?;
+        let db = store.inner()?;
+        let pool = shared_pool(py, store, linker)?;
+        let names = &pool.0;
+        let selection = Selection {
+            clusters: &linker.clusters,
+            live,
+            external,
+            datasets: Some(scope),
+        };
+        let index = self.inner()?;
+        py.detach(|| tokenizer.build(db, names, &selection, index))
+            .map_err(index_error)
+    }
+    fn queue(&mut self, py: Python<'_>, max_pairs: usize) -> PyResult<PairQueue> {
+        let index = self.inner()?;
+        let pairs = py
+            .detach(|| index.top_pairs(max_pairs, 100, 50))
+            .map_err(index_error)?;
+        Ok(PairQueue::new(pairs))
+    }
     #[pyo3(signature=(max_pairs, posting_budget=100, limit=50))]
     fn top_pairs(
         &mut self,
@@ -167,4 +206,17 @@ impl PyBlockerIndex {
         let index = self.0.take();
         py.detach(|| drop(index));
     }
+}
+
+fn shared_pool<'py>(
+    py: Python<'py>,
+    store: &'py PyEntityIndex,
+    linker: &ClusterIndex,
+) -> PyResult<PyRef<'py, Pool>> {
+    if !store.pool.is(&linker.pool) {
+        return Err(PyValueError::new_err(
+            "linker and store must share an identifier pool",
+        ));
+    }
+    Ok(store.pool.try_borrow(py)?)
 }
