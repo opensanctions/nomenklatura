@@ -49,7 +49,6 @@ def run(args):
                     config=DefaultAlgorithm.default_config(),
                     min_threshold=0,
                     discount_internal=1,
-                    blocker_options={"backend": args.backend, "memory": args.memory},
                     heuristic=record,
                 )
                 return calls
@@ -59,14 +58,12 @@ def run(args):
 
 if __name__ == "__main__":
     parser = ArgumentParser(description=__doc__)
-    parser.add_argument("backend", choices=["native", "duckdb"])
     parser.add_argument("entities", type=Path, help="Packed redb statements")
     parser.add_argument(
         "datasets", type=Path, help="JSON array of source dataset names"
     )
     parser.add_argument("output", type=Path)
     parser.add_argument("--limit", type=int, default=50_000, help="Raw pair budget")
-    parser.add_argument("--memory", type=int, default=64, help="Blocker cache in MB")
     args = parser.parse_args()
     logging.basicConfig(level=logging.INFO)
     start = perf_counter()

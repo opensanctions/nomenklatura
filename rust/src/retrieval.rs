@@ -46,49 +46,19 @@ struct Stage {
     _dir: TempDir,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum Ranking {
-    Cosine,
-    Idf,
-    Saturated,
-    Normalized,
-}
-
-impl Ranking {
-    pub fn parse(name: &str) -> Result<Self> {
-        match name {
-            "cosine" => Ok(Self::Cosine),
-            "idf" => Ok(Self::Idf),
-            "saturated" => Ok(Self::Saturated),
-            "normalized" => Ok(Self::Normalized),
-            _ => Err(invalid("unknown blocker ranking").into()),
-        }
+/// Discount repeated evidence within each category and lightly normalize
+/// for record length. Only the ER matcher produces a confidence score.
+fn score(common: f64, product: f64, hits: &mut [Weight]) -> f64 {
+    hits.sort_unstable_by(|a, b| b.idf.total_cmp(&a.idf));
+    let mut counts = [0_u32; 8];
+    let mut evidence = 0.0;
+    for hit in hits {
+        let count = &mut counts[hit.category as usize];
+        *count += 1;
+        evidence += hit.idf / f64::from(*count);
     }
-
-    fn score(self, common: f64, product: f64, hits: &mut [Weight]) -> f64 {
-        let cosine = common / product.sqrt();
-        let value = match self {
-            Self::Cosine => cosine,
-            Self::Idf => common,
-            Self::Saturated | Self::Normalized => {
-                // Global descending order also visits each category in IDF order.
-                hits.sort_unstable_by(|a, b| b.idf.total_cmp(&a.idf));
-                let mut counts = [0_u32; 8];
-                let mut evidence = 0.0;
-                for hit in hits {
-                    let count = &mut counts[hit.category as usize];
-                    *count += 1;
-                    evidence += hit.idf / f64::from(*count);
-                }
-                if self == Self::Normalized {
-                    evidence * cosine.sqrt().sqrt()
-                } else {
-                    evidence
-                }
-            }
-        };
-        (value * 1e12).round() / 1e12
-    }
+    let cosine = common / product.sqrt();
+    (evidence * cosine.sqrt().sqrt() * 1e12).round() / 1e12
 }
 
 // Derived from the vocabulary on both build and reopen, without a format change.
@@ -357,7 +327,6 @@ impl BlockerIndex {
         max_pairs: usize,
         budget: usize,
         limit: usize,
-        ranking: Ranking,
     ) -> Result<Vec<(String, String, f64)>> {
         if max_pairs == 0 || budget == 0 || limit == 0 {
             return Ok(vec![]);
@@ -370,7 +339,7 @@ impl BlockerIndex {
                 .into_iter()
                 .map(|id| (id, String::new(), vec![]))
                 .collect();
-            let lists = self.search(&queries, true, budget, limit, ranking)?;
+            let lists = self.search(&queries, true, budget, limit)?;
             for ((source, _, _), matches) in queries.into_iter().zip(lists) {
                 for (target, score) in matches {
                     // Nonnegative finite scores sort in the same order as their bits.
@@ -406,7 +375,6 @@ impl BlockerIndex {
         internal: bool,
         budget: usize,
         limit: usize,
-        ranking: Ranking,
     ) -> Result<Vec<Matches>> {
         let tx = self.db.begin_read()?;
         let vocab = tx.open_table(VOCAB)?;
@@ -494,16 +462,14 @@ impl BlockerIndex {
                         if query.peek() == Some(&t) {
                             let weight = self.weights[t as usize];
                             common += weight.idf;
-                            if matches!(ranking, Ranking::Saturated | Ranking::Normalized) {
-                                hits.push(weight);
-                            }
+                            hits.push(weight);
                             query.next();
                         }
                         if query.peek().is_none() {
                             break;
                         }
                     }
-                    let score = ranking.score(common, mass * norm, &mut hits);
+                    let score = score(common, mass * norm, &mut hits);
                     results.push((target.to_owned(), score));
                 }
                 results.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
@@ -553,14 +519,11 @@ mod tests {
         for in_memory in [false, true] {
             let mut reader = BlockerIndex::open(&path, 64, in_memory)?;
             let q = row("m", &["common", "rare", "absent"]);
-            assert!(
-                reader.search(std::slice::from_ref(&q), false, 1, 50, Ranking::Cosine)?[0]
-                    .is_empty()
-            );
-            let matches = reader.search(&[q], false, 2, 50, Ranking::Cosine)?;
-            assert_eq!(matches[0][0], ("z".to_owned(), 1.0));
+            assert!(reader.search(std::slice::from_ref(&q), false, 1, 50)?[0].is_empty());
+            let matches = reader.search(&[q], false, 2, 50)?;
+            assert_eq!(matches[0][0].0, "z");
             assert_eq!(matches[0][1].0, "a");
-            assert!(matches[0][1].1 < 1.0);
+            assert!(matches[0][1].1 < matches[0][0].1);
             assert_eq!(reader.stats()?["reads"], 2);
             assert_eq!(reader.stats()?["lookups"], 2);
         }

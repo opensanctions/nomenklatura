@@ -66,7 +66,7 @@ fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<linker::ClusterIndex>()
 }
 
-use crate::retrieval::{BlockerIndex, Entity, Key, Matches, Ranking};
+use crate::retrieval::{BlockerIndex, Entity, Key, Matches};
 
 pub(crate) fn index_error(e: Box<dyn std::error::Error + Send + Sync>) -> PyErr {
     if let Some(io) = e.downcast_ref::<std::io::Error>()
@@ -121,51 +121,45 @@ impl PyBlockerIndex {
     fn stats(&mut self) -> PyResult<std::collections::HashMap<&'static str, u64>> {
         self.inner()?.stats().map_err(index_error)
     }
-    #[pyo3(signature=(subjects,posting_budget=100,limit=50,ranking="cosine"))]
+    #[pyo3(signature=(subjects,posting_budget=100,limit=50))]
     fn search_batch(
         &mut self,
         py: Python<'_>,
         subjects: Vec<Entity>,
         posting_budget: usize,
         limit: usize,
-        ranking: &str,
     ) -> PyResult<Vec<Matches>> {
-        let ranking = Ranking::parse(ranking).map_err(index_error)?;
         let i = self.inner()?;
-        py.detach(|| i.search(&subjects, false, posting_budget, limit, ranking))
+        py.detach(|| i.search(&subjects, false, posting_budget, limit))
             .map_err(index_error)
     }
-    #[pyo3(signature=(max_pairs, posting_budget=100, limit=50,ranking="cosine"))]
+    #[pyo3(signature=(max_pairs, posting_budget=100, limit=50))]
     fn top_pairs(
         &mut self,
         py: Python<'_>,
         max_pairs: usize,
         posting_budget: usize,
         limit: usize,
-        ranking: &str,
     ) -> PyResult<Vec<(String, String, f64)>> {
-        let ranking = Ranking::parse(ranking).map_err(index_error)?;
         let index = self.inner()?;
-        py.detach(|| index.top_pairs(max_pairs, posting_budget, limit, ranking))
+        py.detach(|| index.top_pairs(max_pairs, posting_budget, limit))
             .map_err(index_error)
     }
-    #[pyo3(signature=(ids,posting_budget=100,limit=50,ranking="cosine"))]
+    #[pyo3(signature=(ids,posting_budget=100,limit=50))]
     fn neighbours_batch(
         &mut self,
         py: Python<'_>,
         ids: Vec<String>,
         posting_budget: usize,
         limit: usize,
-        ranking: &str,
     ) -> PyResult<Vec<Matches>> {
-        let ranking = Ranking::parse(ranking).map_err(index_error)?;
         let i = self.inner()?;
         py.detach(|| {
             let queries = ids
                 .into_iter()
                 .map(|id| (id, String::new(), vec![]))
                 .collect::<Vec<_>>();
-            i.search(&queries, true, posting_budget, limit, ranking)
+            i.search(&queries, true, posting_budget, limit)
         })
         .map_err(index_error)
     }

@@ -121,52 +121,40 @@ Maturin builds `nomenklatura._core` from `rust/`. Rebuild after changing Rust
 code. Use `make rust-test` for standalone Rust tests and `make rust-fmt` to
 format the sources. Use `make develop` for optimized builds before timing.
 
-### Native entity blocking
-
-DuckDB is the default. To try the Rust blocker on a short review queue,
-select the native backend and normalized ranking explicitly.
+### Entity blocking
 
 ```bash
-nk xref entities.ftm.json --blocker native --ranking normalized --limit 5000
+nk xref entities.ftm.json --limit 5000
 ```
 
-In Python pass `blocker_options={"backend": "native", "ranking": "normalized"}`
-to `xref()`. The default posting budget is 100 per query. Each endpoint can
-nominate up to 50 neighbours. Set `posting_budget` and `max_candidates` in
-the options to change those limits. The temporary index lives under the
-xref index directory. It closes before scoring. The pair queue keeps up
-to `limit * limit_factor` entries in memory, including candidates the live
-resolver may later skip. Xref stops at `limit` suggestions. On sanctions,
-normalized ranking found more corroborated identities in a short run.
-Cosine covered more identities over 50,000 comparisons.
+Xref and local enrichment use the same Rust/redb index. It indexes a
+snapshot of an FtM view, probes rare terms first and discounts repeated
+evidence within a field. Retrieval scores can exceed one. The ER matcher
+scores suggestions and drives automatic merges.
 
-For enrichment, build a snapshot from an eligible target view once and
-query it with a stream of subjects. Use a fresh path when the data,
-resolution or tokenizer changes.
+Xref keeps a bounded queue of up to `limit * limit_factor` pairs. It releases
+the index before scoring, checks each pair against live resolver decisions
+and stops after `limit` suggestions.
 
 ```python
+from contextlib import closing
 from pathlib import Path
-from nomenklatura.blocker import native
+from nomenklatura.blocker import Index
 
-path = Path("targets.redb")
-native.build(path, target_view.entities())
-with native.open_index(path, memory=64) as index:
-    for subject_id, matches in native.match_entities(index, subjects):
+with closing(Index(target_view, Path("work"))) as index:
+    index.build()
+    for subject_id, matches in index.match_entities(subjects):
         for target_id, retrieval_score in matches:
             print(subject_id, target_id, retrieval_score)
 ```
 
-The cache size is in MiB. Keep a single handle open for repeated queries.
-Each matchable subject with an ID gets a result, including empty lists.
-Same-ID matches and confirmed links should be retrieved separately.
+Each matchable subject with an ID gets a group, including those with no
+matches. Fetch direct IDs and confirmed aliases separately. Closing the
+index removes its temporary files.
 
-Native xref defaults to `cosine` and `native.match_entities` defaults to
-`normalized`. Pass `ranking="cosine"` to recover the prior enrichment order.
-Both modes support `cosine`, `idf`, `saturated` and `normalized`. The latter
-three are unbounded retrieval scores and require ER scoring in xref. Only
-the ER scorer should drive automatic merges. A token shared by every
-record contributes zero weight, so tiny uniform collections can return
-empty lists. See [evaluation and rollout](plans/blocker-ranking.md).
+The previous DuckDB blocker options, backend and ranking selectors and
+unscored xref mode have been removed. See the [enrichment benchmark](plans/enrichment-performance.md)
+for resource measurements and limitations.
 
 ### Releasing
 
