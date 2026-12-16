@@ -86,8 +86,12 @@ of pending decisions the next read reloads the graph. Use
 `resolver.load_into_memory()` to pick up commits from other sessions.
 Materialized store views still need their own updates after a merge.
 
-For an independent positive-only export snapshot, use `resolver.get_linker()`
-or `resolver.get_linker(backend="native")`. See the
+All linkers use the Rust cluster index. Use `Linker()` for an empty
+snapshot and `resolver.get_linker()` for an independent snapshot of
+positive decisions. To share identifiers without sharing cluster state,
+pass `pool=resolver.linker.pool`. Call `linker.add(left, right)` to load
+pairs into a standalone linker. The constructor no longer accepts a
+mapping and `get_linker()` no longer takes a backend argument. See the
 [native linker measurements](plans/native-resolver.md).
 
 ## Reading
@@ -140,7 +144,7 @@ The iterator reads each pair against the current graph so merges between
 yields are visible. The raw queue budget includes pairs skipped because
 of existing judgements.
 
-With a redb store and native linker, xref builds the index from
+With a redb store, xref builds the index from
 [projected property values](plans/native-tokenization.md). Python uses
 Rigour to normalize literal names and emits name parts, exact identifiers
 and full dates. Other stores and enrichment use the full FtM tokenizer.

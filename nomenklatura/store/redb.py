@@ -14,7 +14,7 @@ from followthemoney.statement.util import get_prop_type
 
 from nomenklatura import duck
 from nomenklatura._core import EntityIndex, IdentifierPool
-from nomenklatura.resolver import Linker, LiveLinker, NativeLinker
+from nomenklatura.resolver import Linker, LiveLinker
 from nomenklatura.store.base import Store, View
 from nomenklatura.store.duckdb_batch import STMT_COLUMNS
 
@@ -139,9 +139,7 @@ class RedbStore(Store[DS, SE]):
 
     def __init__(self, dataset: DS, linker: Linker[SE], path: Path):
         super().__init__(dataset, linker)
-        self.pool = (
-            linker.pool if isinstance(linker, NativeLinker) else IdentifierPool()
-        )
+        self.pool = linker.pool
         self.index = EntityIndex.open(path, self.pool)
 
     def view(self, scope: DS, external: bool = False) -> RedbView[DS, SE]:
@@ -150,47 +148,25 @@ class RedbStore(Store[DS, SE]):
     def _sources(self, canonical: str) -> list[str]:
         return sorted(self.linker.get_referents(canonical) | {canonical})
 
-    def _python_groups(
-        self, batch: list[str], datasets: set[str] | None, external: bool
-    ) -> list[list[tuple[str, list[EntityRow]]]]:
-        groups = [self._sources(key) for key in batch]
-        records = iter(self.index.get_many([raw for group in groups for raw in group]))
-
-        def visible() -> list[EntityRow]:
-            return [
-                row
-                for row in next(records) or ()
-                if (datasets is None or row[3] in datasets) and (external or not row[7])
-            ]
-
-        return [[(raw, visible()) for raw in group] for group in groups]
-
     def _read(
         self,
         ids: Iterable[str],
-        datasets: set[str] | None,
         external: bool,
-        scope: bytes | None = None,
+        scope: bytes | None,
     ) -> Generator[SE, None, None]:
         """Resolve canonical keys in bounded groups, keeping FtM assembly in Python."""
         source = iter(ids)
         linker = self.linker
-        native = isinstance(linker, NativeLinker)
-        if native and datasets is not None and scope is None:
-            scope = self.index.scope(list(datasets))
         while batch := list(islice(source, 128)):
             while batch:
-                if isinstance(linker, NativeLinker):
-                    # Resolve the current index each time, including after rollbacks.
-                    groups, _ = self.index.read_clusters(
-                        batch,
-                        linker._index,
-                        isinstance(linker, LiveLinker),
-                        external,
-                        scope,
-                    )
-                else:
-                    groups = self._python_groups(batch, datasets, external)
+                # A rollback can replace the index between batches.
+                groups, _ = self.index.read_clusters(
+                    batch,
+                    linker._index,
+                    isinstance(linker, LiveLinker),
+                    external,
+                    scope,
+                )
                 for canonical, group in zip(batch, groups, strict=False):
                     entity = self._assemble_group(canonical, group)
                     if entity is not None:
@@ -219,17 +195,14 @@ class RedbStore(Store[DS, SE]):
             for raw, rows in group
             for prop, schema, value, dataset, lang, original, first, is_external, key, last, origin, _ in rows
         ]
-        if isinstance(self.linker, NativeLinker):
-            return self.assemble_resolved(statements)
-        return self.assemble(statements)
+        return self.assemble_resolved(statements)
 
     def get_entity(
         self, id: str, *, datasets: set[str] | None = None, external: bool = False
     ) -> SE | None:
         """Read all sources by default. Views restrict membership to their scope."""
-        return next(
-            self._read([self.linker.get_canonical(id)], datasets, external), None
-        )
+        scope = self.index.scope(list(datasets)) if datasets is not None else None
+        return next(self._read([self.linker.get_canonical(id)], external, scope), None)
 
     def update(self, id: str) -> None:
         # Membership and outgoing references are both resolved on read.
@@ -252,7 +225,7 @@ class RedbView(View[DS, SE]):
     def get_entity(self, id: str) -> SE | None:
         key = self.store.linker.get_canonical(id)
         return next(
-            self.store._read([key], self.dataset_names, self.external, self._scope),
+            self.store._read([key], self.external, self._scope),
             None,
         )
 
@@ -266,30 +239,23 @@ class RedbView(View[DS, SE]):
     def _unique(self, ids: Iterable[str]) -> Iterator[str]:
         # A sparse bitmap avoids retaining all public strings during a scan.
         pages: dict[int, bytearray] = {}
-        other: set[str] = set()
         for raw in ids:
             key = self.store.linker.get_canonical(raw)
             ordinal = self.store.pool.lookup(key)
             if ordinal is None:
-                # A Python snapshot can have canonical IDs absent from the file.
-                if key in other:
-                    continue
-                other.add(key)
-            else:
-                page, bit = divmod(ordinal, 4096)
-                if page not in pages:
-                    pages[page] = bytearray(512)
-                byte, offset = divmod(bit, 8)
-                mask = 1 << offset
-                if pages[page][byte] & mask:
-                    continue
-                pages[page][byte] |= mask
+                continue  # Neither the store nor the linker knows this ID.
+            page, bit = divmod(ordinal, 4096)
+            if page not in pages:
+                pages[page] = bytearray(512)
+            byte, offset = divmod(bit, 8)
+            mask = 1 << offset
+            if pages[page][byte] & mask:
+                continue
+            pages[page][byte] |= mask
             yield key
 
     def get_entities(self, ids: Iterable[str]) -> Generator[SE, None, None]:
-        yield from self.store._read(
-            self._unique(ids), self.dataset_names, self.external, self._scope
-        )
+        yield from self.store._read(self._unique(ids), self.external, self._scope)
 
     def entities(
         self,
@@ -312,7 +278,7 @@ class RedbView(View[DS, SE]):
         found = {
             entity.id: entity
             for entity in self.store._read(
-                dict.fromkeys(keys), self.dataset_names, self.external, self._scope
+                dict.fromkeys(keys), self.external, self._scope
             )
         }
         return [found.get(key) for key in keys]

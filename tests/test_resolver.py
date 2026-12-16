@@ -179,7 +179,10 @@ def test_linker(resolver: Resolver[StatementEntity], db_session):
     #   Q123 canon_a a1 a2 # removed a3
     #   canon_b b1 b2
     #   c2
-    assert len(linker._mapping) == 7, linker._mapping
+    assert dict(linker.mappings()) == {
+        **dict.fromkeys(["a1", "a2", canon_a.id, "Q123"], "Q123"),
+        **dict.fromkeys(["b1", "b2", canon_b.id], canon_b.id),
+    }
     assert "a1" in linker.get_referents("Q123")
     assert "a2" in linker.get_referents("Q123")
     assert canon_a.id in linker.get_referents("Q123")
@@ -189,7 +192,7 @@ def test_linker(resolver: Resolver[StatementEntity], db_session):
     assert linker.get_canonical("c2") == "c2"
     assert linker.get_canonical("x1") == "x1"
     assert linker.get_canonical("a3") == "a3"
-    assert linker.connected_ids("a1") == linker._mapping["a1"]
+    assert linker.connected_ids("a1") == ("Q123", canon_a.id, "a2", "a1")
     assert linker.connected_ids("unknown") == ("unknown",)
 
     # get_referents with canonicals=False excludes NK- and QID entries
@@ -205,11 +208,6 @@ def test_linker(resolver: Resolver[StatementEntity], db_session):
     assert linker.get_canonical("a1") == "Q123"
     assert linker.get_canonical("x1") == "x1"
 
-    # All nodes in a cluster share the same tuple object
-    assert linker._mapping["a1"] is linker._mapping["a2"]
-    assert linker._mapping["a1"] is linker._mapping["Q123"]
-    assert linker._mapping["b1"] is linker._mapping["b2"]
-
     # canonicals() does not yield non-canonical heads
     canonical_ids = {c.id for c in linker.canonicals()}
     assert "Q123" in canonical_ids
@@ -222,9 +220,8 @@ def test_linker_non_canonical_cluster():
     """A cluster with only source IDs (no NK-, no QID) picks the
     lexicographic max as canonical — a faulty but acceptable result."""
 
-    cluster = ("src-zzz", "src-aaa")
-    mapping: dict[str, tuple[str, ...]] = {"src-aaa": cluster, "src-zzz": cluster}
-    linker: Linker = Linker(mapping)
+    linker: Linker = Linker()
+    assert linker.add("src-aaa", "src-zzz") == "src-zzz"
 
     assert linker.get_canonical("src-aaa") == "src-zzz"
     assert linker.get_canonical("src-zzz") == "src-zzz"

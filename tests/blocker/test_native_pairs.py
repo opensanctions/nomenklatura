@@ -52,7 +52,6 @@ def test_native_projection(tmp_path, resolver):
             ) as idx:
                 projection.scan(
                     view,
-                    resolver.linker,
                     lambda batch: idx.add_batch(projection.tokenize(batch)),
                 )
                 idx.finalize()
@@ -112,7 +111,7 @@ def test_projection_batches(tmp_path, resolver):
                 assert schema == "Company" and tokens == []
                 ids.add(key)
 
-        projection.scan(store.default_view(), resolver.linker, collect)
+        projection.scan(store.default_view(), collect)
         assert sizes == [5000, 1]
         assert len(ids) == 5001
 
@@ -194,10 +193,10 @@ def test_native_pair_rollback(tmp_path, resolver, db_session):
         assert index.consumed == 6
 
 
-def test_same_queue_both_paths(tmp_path, resolver):
+def test_same_queue_live_and_snapshot(tmp_path, resolver):
     ds, path = source(tmp_path)
 
-    def pairs(linker):
+    def pairs(linker, decisions=None):
         with closing(RedbStore(ds, linker, path)) as store:
             index = Index(store.default_view(), tmp_path)
             queue = PairQueue(
@@ -210,12 +209,13 @@ def test_same_queue_both_paths(tmp_path, resolver):
             )
             return [
                 (a.to_dict(), b.to_dict(), score)
-                for a, b, score in index._resolve(queue)
+                for a, b, score in index._resolve(queue, decisions)
             ]
 
     actual = pairs(resolver.linker)
     assert len(actual) == 2
-    assert actual == pairs(Linker({}))
+    assert actual == pairs(Linker())
+    assert actual == pairs(Linker(), resolver.linker)
 
 
 def test_qids_are_consumer_policy(tmp_path, resolver, db_session):

@@ -13,7 +13,7 @@ from rigour.reset import reset_caches
 from nomenklatura._core import BlockerIndex, PairQueue
 from nomenklatura.blocker.projection import XrefProjection
 from nomenklatura.blocker.tokenizer import tokenize_entity
-from nomenklatura.resolver import Identifier, LiveLinker, NativeLinker
+from nomenklatura.resolver import Identifier, LiveLinker
 from nomenklatura.store.base import View
 from nomenklatura.store.redb import RedbView
 
@@ -82,14 +82,13 @@ class Index(Generic[DS, SE]):
     def _build_xref(self) -> None:
         """Internal pairs use the same frozen terms on both sides."""
         view = self.view
-        linker = view.store.linker
-        if not isinstance(view, RedbView) or not isinstance(linker, NativeLinker):
+        if not isinstance(view, RedbView):
             self.build()
             return
         with self._writer() as writer:
             projection = XrefProjection()
             projection.scan(
-                view, linker, lambda batch: writer.add_batch(projection.tokenize(batch))
+                view, lambda batch: writer.add_batch(projection.tokenize(batch))
             )
 
     def stats(self) -> dict[str, int]:
@@ -115,11 +114,7 @@ class Index(Generic[DS, SE]):
         view = self.view
         graph = linker if linker is not None else view.store.linker
         try:
-            if (
-                isinstance(view, RedbView)
-                and isinstance(graph, NativeLinker)
-                and graph is view.store.linker
-            ):
+            if isinstance(view, RedbView) and graph is view.store.linker:
                 while pair := queue.read_pair(
                     view.store.index,
                     graph._index,

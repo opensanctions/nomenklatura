@@ -117,7 +117,7 @@ def worker(args):
             times["insert"] += time.perf_counter() - start
 
         start = time.perf_counter()
-        projection.scan(view, linker, consume)
+        projection.scan(view, consume)
         elapsed = time.perf_counter() - start
         times["read"] = elapsed - times["tokenize"] - times["insert"]
     start = time.perf_counter()
