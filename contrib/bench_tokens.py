@@ -63,7 +63,8 @@ def worker(args):
     from rigour.ids.wikidata import is_qid
 
     from nomenklatura._core import BlockerIndex
-    from nomenklatura.blocker.index import Index, _token_metadata, rows
+    from nomenklatura.blocker.index import Index, rows
+    from nomenklatura.blocker.projection import XrefProjection
     from nomenklatura.matching import DefaultAlgorithm
     from nomenklatura.resolver import LiveLinker
     from nomenklatura.store.redb import RedbStore
@@ -105,22 +106,30 @@ def worker(args):
             times["insert"] += time.perf_counter() - start
         del entities, batch
     else:
-        rules = [] if args.variant == "minimal" else args.variant.split("+")
-        times["read"], times["tokenize"], times["insert"] = idx._build_store(
-            store.index,
-            linker._index,
-            True,
-            False,
-            view._scope,
-            *_token_metadata(),
-            rules,
-        )
+        projection = XrefProjection()
+
+        def consume(batch):
+            start = time.perf_counter()
+            terms = projection.tokenize(batch)
+            times["tokenize"] += time.perf_counter() - start
+            start = time.perf_counter()
+            idx.add_batch(terms)
+            times["insert"] += time.perf_counter() - start
+
+        start = time.perf_counter()
+        projection.scan(view, linker, consume)
+        elapsed = time.perf_counter() - start
+        times["read"] = elapsed - times["tokenize"] - times["insert"]
     start = time.perf_counter()
     idx.finalize()
     times["finalize"] = time.perf_counter() - start
     times["build"] = time.perf_counter() - t
     times["build_cpu"] = time.process_time() - c
     stats = idx.stats()
+    ids = hashlib.sha256()
+    for offset in range(0, stats["entities"], 5000):
+        for entity_id in idx.ids(offset, 5000):
+            ids.update(entity_id.encode() + b"\0")
     print(args.variant, stats, dict(times), flush=True)
     t, c = phase("rank")
     if args.ids:
@@ -190,7 +199,13 @@ def worker(args):
     times["consume_cpu"] = time.process_time() - c
     print(
         json.dumps(
-            dict(times=times, counts=counts, digest=digest.hexdigest(), stats=stats)
+            dict(
+                times=times,
+                counts=counts,
+                digest=digest.hexdigest(),
+                stats=stats,
+                ids=ids.hexdigest(),
+            )
         ),
         flush=True,
     )
@@ -200,9 +215,7 @@ def worker(args):
 if __name__ == "__main__":
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("work", type=Path)
-    p.add_argument(
-        "variant", nargs="?", help="python, minimal or + joined Rust experiments"
-    )
+    p.add_argument("variant", nargs="?", choices=("python", "hybrid"))
     p.add_argument(
         "--prepare", type=Path, help="Pack the frozen sanctions DuckDB table once"
     )

@@ -73,7 +73,7 @@ def xref(
         )
 
     try:
-        index.build()
+        index._build_xref()
         for left, right, _ in index.pairs(max_pairs, linker=linker):
             if index.consumed // 1000 > idx // 1000:
                 report(index.consumed)

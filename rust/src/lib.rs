@@ -6,4 +6,3 @@ pub mod linker;
 mod python;
 pub mod retrieval;
 pub mod store;
-pub mod tokenizer;

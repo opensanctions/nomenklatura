@@ -1,3 +1,4 @@
+from collections.abc import Callable
 from os import PathLike
 
 class PostingIndex:
@@ -56,17 +57,6 @@ class BlockerIndex:
         limit: int = 50,
     ) -> list[list[tuple[str, float]]]: ...
     def queue(self, max_pairs: int) -> PairQueue: ...
-    def _build_store(
-        self,
-        store: EntityIndex,
-        linker: ClusterIndex,
-        live: bool,
-        external: bool,
-        scope: bytes,
-        metadata: dict[str, tuple[bool, str, list[str], dict[str, str]]],
-        parts: list[tuple[str, str]],
-        experiments: list[str],
-    ) -> tuple[float, float, float]: ...
     def top_pairs(
         self,
         max_pairs: int,
@@ -98,6 +88,8 @@ EntityRow = tuple[
 
 Group = list[tuple[str, list[EntityRow]]]
 
+ProjectedRow = tuple[str, str, list[tuple[str, str]]]
+
 class EntityIndex:
     """Immutable raw entities, indexed by source, schema and raw reference."""
     @staticmethod
@@ -111,6 +103,17 @@ class EntityIndex:
     def add_batch(self, records: list[tuple[str, list[EntityRow]]]) -> None: ...
     def finalize(self) -> None: ...
     def scope(self, datasets: list[str]) -> bytes: ...
+    def _project(
+        self,
+        linker: ClusterIndex,
+        live: bool,
+        external: bool,
+        scope: bytes,
+        matchable: set[str],
+        ancestors: dict[str, list[str]],
+        properties: set[str],
+        consume: Callable[[list[ProjectedRow]], None],
+    ) -> None: ...
     def read_clusters(
         self,
         ids: list[str],

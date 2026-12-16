@@ -1,6 +1,7 @@
 """A single, temporary retrieval index for xref and local enrichment."""
 
 from collections.abc import Iterable, Iterator
+from contextlib import contextmanager
 from itertools import islice
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -10,6 +11,7 @@ from followthemoney import DS, SE, StatementEntity, model
 from rigour.reset import reset_caches
 
 from nomenklatura._core import BlockerIndex, PairQueue
+from nomenklatura.blocker.projection import XrefProjection
 from nomenklatura.blocker.tokenizer import tokenize_entity
 from nomenklatura.resolver import Identifier, LiveLinker, NativeLinker
 from nomenklatura.store.base import View
@@ -34,30 +36,6 @@ def rows(
             yield entity.id, entity.schema.name, sorted(terms)
 
 
-def _token_metadata() -> tuple[
-    dict[str, tuple[bool, str, list[str], dict[str, str]]], list[tuple[str, str]]
-]:
-    """Compile the FtM model once for the experimental native index builder."""
-    from followthemoney.names import PART_TAG_PROPS, schema_type_tag
-
-    return (
-        {
-            s.name: (
-                s.matchable,
-                schema_type_tag(s).value,
-                sorted(s.names),
-                {
-                    p.name: p.type.name
-                    for p in s.properties.values()
-                    if p.matchable and p.type.name in {"name", "identifier", "date"}
-                },
-            )
-            for s in model.schemata.values()
-        },
-        [(p, t.value) for p, tags in PART_TAG_PROPS for t in tags],
-    )
-
-
 class Index(Generic[DS, SE]):
     """Own a frozen view's temporary index until close()."""
 
@@ -74,7 +52,8 @@ class Index(Generic[DS, SE]):
             raise RuntimeError("Build the index before reading it")
         return self._index
 
-    def build(self) -> None:
+    @contextmanager
+    def _writer(self) -> Iterator[BlockerIndex]:
         if self._work is not None:
             raise RuntimeError("Index already built")
         schemata = list(model.matchable_schemata())
@@ -86,13 +65,32 @@ class Index(Generic[DS, SE]):
         try:
             path = Path(self._work.name) / "blocker.redb"
             self._index = BlockerIndex.create(path, compatibility)
-            entities = self.view.entities(include_schemata=schemata)
-            for batch in batched(rows(entities), 5000):
-                self._index.add_batch(list(batch))
+            yield self._index
             self._index.finalize()
         except BaseException:
             self.close()
             raise
+
+    def build(self) -> None:
+        """Use the same FtM tokenizer as match_entities for registry lookups."""
+        with self._writer() as writer:
+            schemata = list(model.matchable_schemata())
+            entities = self.view.entities(include_schemata=schemata)
+            for batch in batched(rows(entities), 5000):
+                writer.add_batch(list(batch))
+
+    def _build_xref(self) -> None:
+        """Internal pairs use the same frozen terms on both sides."""
+        view = self.view
+        linker = view.store.linker
+        if not isinstance(view, RedbView) or not isinstance(linker, NativeLinker):
+            self.build()
+            return
+        with self._writer() as writer:
+            projection = XrefProjection()
+            projection.scan(
+                view, linker, lambda batch: writer.add_batch(projection.tokenize(batch))
+            )
 
     def stats(self) -> dict[str, int]:
         return self._reader.stats()

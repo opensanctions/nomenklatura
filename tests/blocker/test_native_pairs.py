@@ -1,10 +1,12 @@
 from contextlib import closing
 
+import pytest
 from followthemoney import Dataset, Statement, model
 
 from nomenklatura import Judgement
 from nomenklatura._core import BlockerIndex, PairQueue
 from nomenklatura.blocker import Index
+from nomenklatura.blocker.projection import XrefProjection, terms
 from nomenklatura.resolver import Linker
 from nomenklatura.store.redb import RedbStore, build
 
@@ -30,8 +32,7 @@ def source(tmp_path):
 
 
 def test_native_projection(tmp_path, resolver):
-    from nomenklatura.blocker.index import _token_metadata
-
+    projection = XrefProjection()
     ds, path = source(tmp_path)
     head = resolver.decide("a", "b", Judgement.POSITIVE).id
     with closing(RedbStore(ds, resolver.linker, path)) as store:
@@ -49,14 +50,10 @@ def test_native_projection(tmp_path, resolver):
             with closing(
                 BlockerIndex.create(tmp_path / f"{external}.redb", compat)
             ) as idx:
-                idx._build_store(
-                    store.index,
-                    resolver.linker._index,
-                    True,
-                    external,
-                    view._scope,
-                    *_token_metadata(),
-                    [],
+                projection.scan(
+                    view,
+                    resolver.linker,
+                    lambda batch: idx.add_batch(projection.tokenize(batch)),
                 )
                 idx.finalize()
                 assert set(idx.ids(0, 100)) == set(expected)
@@ -67,6 +64,105 @@ def test_native_projection(tmp_path, resolver):
                 ):
                     matches = idx.search_batch([("q", "Company", [("np", token)])])
                     assert [i for i, _ in matches[0]] == ([head] if present else [])
+
+
+def test_projected_terms():
+    fields = {"name": "name", "alias": "name", "id": "identifier", "dob": "date"}
+    values = [
+        ("name", "Straße, МОСКВА. 北京"),
+        ("alias", "STRASSE Москва 北京"),
+        ("name", "..."),
+        ("id", "pl-000098/23"),
+        ("id", "pl-000098/23"),
+        ("id", ""),
+        ("dob", "2000"),
+        ("dob", "2000-03"),
+        ("dob", "2001-02-01"),
+        ("dob", "200X-01-02"),
+        ("other", "ignored"),
+    ]
+    assert terms(fields, values) == [
+        ("date", "2001-02-01"),
+        ("identifier", "pl-000098/23"),
+        ("name", "strasse москва 北京"),
+        ("np", "strasse"),
+        ("np", "москва"),
+        ("np", "北京"),
+    ]
+
+
+def test_projection_batches(tmp_path, resolver):
+    ds = Dataset.make({"name": "alpha"})
+    path = tmp_path / "source.redb"
+    build(
+        path,
+        (
+            Statement(str(n), "notes", "Company", "ignored", "alpha")
+            for n in range(5001)
+        ),
+    )
+    with closing(RedbStore(ds, resolver.linker, path)) as store:
+        projection = XrefProjection()
+        sizes = []
+        ids = set()
+
+        def collect(batch):
+            sizes.append(len(batch))
+            for key, schema, tokens in projection.tokenize(batch):
+                assert schema == "Company" and tokens == []
+                ids.add(key)
+
+        projection.scan(store.default_view(), resolver.linker, collect)
+        assert sizes == [5000, 1]
+        assert len(ids) == 5001
+
+
+def test_projection_interruption(tmp_path, resolver, monkeypatch):
+    ds, path = source(tmp_path)
+    work = tmp_path / "index"
+
+    def broken(self, batch):
+        raise RuntimeError("interrupted")
+
+    with closing(RedbStore(ds, resolver.linker, path)) as store:
+        index = Index(store.default_view(), work)
+        with monkeypatch.context() as patch:
+            patch.setattr(XrefProjection, "tokenize", broken)
+            with pytest.raises(RuntimeError, match="interrupted"):
+                index._build_xref()
+        assert not list(work.iterdir())
+        index._build_xref()
+        index.close()
+
+
+def test_only_redb_xref_skips_assembly(tmp_path, resolver, db_session, monkeypatch):
+    from nomenklatura.xref import xref
+
+    ds = Dataset.make({"name": "alpha"})
+    path = tmp_path / "source.redb"
+    build(
+        path,
+        [
+            Statement("a", "name", "Company", "ABC Holdings", "alpha"),
+            Statement("b", "name", "Company", "ABC Holdings", "alpha"),
+            Statement("c", "name", "Company", "Unrelated", "alpha"),
+        ],
+    )
+    with closing(RedbStore(ds, resolver.linker, path)) as store:
+
+        def unexpected_scan(*args, **kwargs):
+            raise AssertionError("xref assembled the full entity stream")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(type(store.default_view()), "entities", unexpected_scan)
+            xref(resolver, db_session, store, tmp_path / "work", min_threshold=0)
+            ((left, right, _),) = resolver.get_candidates()
+            assert {left, right} == {"a", "b"}
+
+        with closing(Index(store.default_view(), tmp_path / "work")) as index:
+            monkeypatch.setattr(XrefProjection, "scan", unexpected_scan)
+            index.build()
+            assert index.stats()["entities"] == 3
 
 
 def test_native_pair_rollback(tmp_path, resolver, db_session):
