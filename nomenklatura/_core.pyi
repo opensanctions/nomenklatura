@@ -38,21 +38,18 @@ class BlockerIndex:
         subjects: list[IndexRow],
         posting_budget: int = 100,
         limit: int = 50,
-        ranking: str = "cosine",
     ) -> list[list[tuple[str, float]]]: ...
     def top_pairs(
         self,
         max_pairs: int,
         posting_budget: int = 100,
         limit: int = 50,
-        ranking: str = "cosine",
     ) -> list[tuple[str, str, float]]: ...
     def neighbours_batch(
         self,
         ids: list[str],
         posting_budget: int = 100,
         limit: int = 50,
-        ranking: str = "cosine",
     ) -> list[list[tuple[str, float]]]: ...
     def close(self) -> None: ...
 

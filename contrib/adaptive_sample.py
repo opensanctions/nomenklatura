@@ -1,10 +1,9 @@
-"""Generate degraded KRS names and run the NK baseline on a private index copy."""
+"""Generate degraded KRS names and run the NK baseline on the KRS dump."""
 
 import csv
 import logging
 import random
 import re
-import shutil
 from argparse import ArgumentParser
 from pathlib import Path
 
@@ -56,7 +55,6 @@ def corrupt(name: str, mode: str, rng: random.Random) -> str | None:
 def main() -> None:
     ap = ArgumentParser(description=__doc__)
     ap.add_argument("registry", type=Path)
-    ap.add_argument("krs_run", type=Path)
     ap.add_argument("output", type=Path)
     args = ap.parse_args()
     args.output.mkdir(parents=True, exist_ok=False)
@@ -98,10 +96,11 @@ def main() -> None:
                     {"schema": "Company", "id": sid, "properties": {"name": [query]}},
                 )
             )
-    shutil.copyfile(args.krs_run / "index.duckdb", args.output / "index.duckdb")
-    idx = Index(None, args.output, {"memory": 3000, "max_candidates": 200})
+    from contrib.krs_retrieval import NameView
+
+    idx = Index(NameView(args.registry, "pl_krs", True), args.output)
     try:
-        idx.con.execute("SET threads=3")
+        idx.build()
         with (args.output / "baseline.csv").open("w", newline="") as fh:
             writer = csv.writer(fh)
             writer.writerow(["sid", "tid", "pos", "score"])

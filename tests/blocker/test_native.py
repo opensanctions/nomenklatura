@@ -1,11 +1,13 @@
+from contextlib import closing
+from math import log
 from pathlib import Path
+from unittest.mock import Mock
 
-import duckdb
 import pytest
 from followthemoney import Dataset, StatementEntity
 
 from nomenklatura._core import BlockerIndex
-from nomenklatura.blocker.native import build, match_entities, write_pairs
+from nomenklatura.blocker.index import Index
 
 
 def test_native_retrieval(tmp_path: Path):
@@ -23,22 +25,18 @@ def test_native_retrieval(tmp_path: Path):
         assert idx.ids(0, 2) == [r[0] for r in order[:2]]
         assert idx.neighbours_batch(["a", "z", "b"], 2) == [
             [],
-            [("a", pytest.approx(0.57735026919))],
+            [("a", pytest.approx(log(2) * (1 / 3) ** 0.125))],
             [],
         ]
-        assert idx.neighbours_batch(["a"], 3) == [[("z", pytest.approx(0.57735026919))]]
+        assert idx.neighbours_batch(["a"], 3) == [
+            [("z", pytest.approx(log(2) * (1 / 3) ** 0.125))]
+        ]
         assert idx.search_batch(
             [("x", "Person", []), ("q", "Company", [("np", "rare")])]
         ) == [[], []]
         with pytest.raises(ValueError):
             idx.neighbours_batch(["unknown"])
-        pairs = tmp_path / f"pairs{n}.parquet"
-        write_pairs(idx, pairs, 2)
-        with duckdb.connect() as db:
-            assert db.execute(
-                "SELECT left_id,right_id,left_rank,right_rank FROM read_parquet(?)",
-                [str(pairs)],
-            ).fetchall() == [("z", "a", 1, None)]
+        assert idx.top_pairs(1, posting_budget=2)[0][:2] == ("z", "a")
         idx.close()
         idx.close()
         with pytest.raises(ValueError):
@@ -57,7 +55,11 @@ def test_zero_mass_and_ties(tmp_path: Path):
         ("a", "Person", terms),
         ("b", "Person", terms[:1]),
     ]
-    assert index.search_batch(subjects, limit=1) == [[("a", 1.0)], [("z", 1.0)], []]
+    assert index.search_batch(subjects, limit=1) == [
+        [("a", pytest.approx(log(1.5)))],
+        [("z", pytest.approx(log(1.5)))],
+        [],
+    ]
     assert index.search_batch(subjects) == [
         index.search_batch([s])[0] for s in subjects
     ]
@@ -75,10 +77,11 @@ def test_native_ftm(tmp_path: Path):
     a = person("a", "Paul Example")
     b = person("b", "Hassan Javid")
     c = person("c", "Paul Example")
-    path = tmp_path / "ftm.redb"
-    build(path, [a, b])
-    index = BlockerIndex.open(path)
-    matches = list(match_entities(index, iter([a, c])))
+    view = Mock()
+    view.entities.return_value = [a, b]
+    index = Index(view, tmp_path)
+    index.build()
+    matches = list(index.match_entities(iter([a, c])))
     assert matches[0][1] == []
     assert matches[1][1][0][0].id == "a"
     index.close()
@@ -138,7 +141,8 @@ def test_top_pairs_bounded_union(tmp_path: Path):
         try:
             index.add_batch(order)
             index.finalize()
-            expected = [("b", "a", 1.0), ("c", "a", 1.0), ("c", "b", 1.0)]
+            score = pytest.approx(log(4 / 3))
+            expected = [("b", "a", score), ("c", "a", score), ("c", "b", score)]
             for k in (0, 1, 2, 3, 10):
                 assert index.top_pairs(k) == expected[:k]
             assert index.top_pairs(10, limit=1) == expected[:2]
@@ -147,11 +151,8 @@ def test_top_pairs_bounded_union(tmp_path: Path):
             index.close()
 
 
-@pytest.mark.parametrize("ranking", ["cosine", "idf", "saturated", "normalized"])
-def test_ranking_arithmetic(tmp_path, ranking):
+def test_ranking_arithmetic(tmp_path):
     from math import log, sqrt
-
-    from nomenklatura.blocker.native import open_index
 
     # Three name representations with different frequencies, plus a date.
     n, part, symbol, date = ("name", "n"), ("np", "p"), ("sy", "s"), ("date", "d")
@@ -168,12 +169,7 @@ def test_ranking_arithmetic(tmp_path, ranking):
     shared = 2 * rare + mid + common
     cosine = shared / sqrt(shared * (shared + log(5)))
     saturated = 2 * rare + mid / 2 + common / 3
-    expected = {
-        "cosine": cosine,
-        "idf": shared,
-        "saturated": saturated,
-        "normalized": saturated * cosine**0.25,
-    }[ranking]
+    expected = saturated * cosine**0.25
     for i, order in enumerate((rows, rows[::-1])):
         path = tmp_path / f"order-{i}.redb"
         idx = BlockerIndex.create(path, [("Person", "Person")])
@@ -181,24 +177,22 @@ def test_ranking_arithmetic(tmp_path, ranking):
             for row in order:
                 idx.add_batch([row])
             idx.finalize()
-            before = idx.top_pairs(20, ranking=ranking)
+            before = idx.top_pairs(20)
         finally:
             idx.close()
-        with open_index(path, memory=8) as reader:
-            assert reader.top_pairs(20, ranking=ranking) == before
+        with closing(BlockerIndex.open(path, cache_mb=8)) as reader:
+            assert reader.top_pairs(20) == before
             assert len(before) == 6
             assert before[0] == ("b", "a", pytest.approx(expected))
             if i == 0:
                 reference = before
             else:
                 assert before == reference
-            left, right, empty = reader.neighbours_batch(
-                ["a", "b", "e"], ranking=ranking
-            )
+            left, right, empty = reader.neighbours_batch(["a", "b", "e"])
             assert dict(left)["b"] == dict(right)["a"] == before[0][2]
             assert empty == []
-            assert reader.search_batch([("a", "Person", a)], ranking=ranking) == [left]
-            assert reader.neighbours_batch(["a"], ranking=ranking) == [left]
+            assert reader.search_batch([("a", "Person", a)]) == [left]
+            assert reader.neighbours_batch(["a"]) == [left]
         with pytest.raises(ValueError, match="closed"):
             reader.stats()
 
@@ -216,65 +210,6 @@ def test_rank_before_truncation(tmp_path):
             ]
         )
         idx.finalize()
-        assert idx.top_pairs(1)[0][:2] == ("b", "a")
-        for ranking in ("idf", "saturated", "normalized"):
-            assert idx.top_pairs(1, ranking=ranking)[0][:2] == ("d", "c")
-        with pytest.raises(ValueError, match="ranking"):
-            idx.top_pairs(10, ranking="typo")
+        assert idx.top_pairs(1)[0][:2] == ("d", "c")
     finally:
         idx.close()
-
-
-def test_snapshot_build_failure_and_reuse(tmp_path):
-    from nomenklatura.blocker.native import open_index
-
-    path = tmp_path / "target.redb"
-
-    def broken():
-        raise RuntimeError("interrupted stream")
-        yield
-
-    with pytest.raises(RuntimeError, match="interrupted stream"):
-        build(path, broken())
-    assert not path.exists()
-    build(path, [])
-    with pytest.raises(OSError):
-        build(path, [])
-    with open_index(path, memory=8) as index:
-        assert index.top_pairs(100) == []
-        assert index.search_batch([("q", "Company", [])]) == [[]]
-        with pytest.raises(ValueError, match="ranking"):
-            list(match_entities(index, [], ranking="typo"))
-        assert list(match_entities(index, [])) == []
-
-
-def test_enrichment_default_and_cosine_fallback(tmp_path, monkeypatch):
-    from nomenklatura.blocker import native
-
-    path = tmp_path / "direction.redb"
-    builder = BlockerIndex.create(path, [("Person", "Person")])
-    name, date = ("np", "x"), ("date", "d")
-    try:
-        # The shorter target wins on cosine alone. Independent evidence
-        # outweighs the longer target's additional details in directed search.
-        builder.add_batch(
-            [
-                ("short", "Person", [name]),
-                ("long", "Person", [name, date] + [("wd", str(i)) for i in range(10)]),
-                ("empty", "Person", []),
-            ]
-        )
-        builder.finalize()
-    finally:
-        builder.close()
-    monkeypatch.setattr(native, "rows", iter)
-    subjects = [("subject", "Person", [name, date]), ("no-terms", "Person", [])]
-    with native.open_index(path, memory=8) as idx:
-        inferred = list(native.match_entities(idx, iter(subjects), limit=1))
-        assert inferred == list(
-            native.match_entities(idx, subjects, limit=1, ranking="normalized")
-        )
-        assert inferred[0][1][0][0].id == "long"
-        assert inferred[1][1] == []
-        old = list(native.match_entities(idx, subjects, limit=1, ranking="cosine"))
-        assert old[0][1][0][0].id == "short"

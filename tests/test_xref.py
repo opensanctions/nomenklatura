@@ -109,6 +109,9 @@ def test_xref_skips_external_pairs(
     store = MemoryStore(dataset, resolver.linker)
     with store.writer() as writer:
         entities = (("ext-1", True), ("ext-2", True), ("int-1", False))
+        background = StatementEntity(dataset, {"id": "other", "schema": "Company"})
+        background.add("name", "Independent")
+        writer.add_entity(background)
         for entity_id, external in entities:
             entity = StatementEntity(dataset, {"id": entity_id, "schema": "Company"})
             entity.add("name", "Zeta Petrochemical Holding", external=external)
@@ -157,7 +160,14 @@ def test_xref_live_decisions(tmp_path, db_session, resolver, monkeypatch):
             pass
 
     monkeypatch.setattr("nomenklatura.xref.Index", FrozenIndex)
-    xref(resolver, db_session, store, tmp_path, scored=False, auto_threshold=0.5)
+    xref(
+        resolver,
+        db_session,
+        store,
+        tmp_path,
+        heuristic=lambda *args: 1.0,
+        auto_threshold=0.5,
+    )
     assert resolver.get_judgement("b", "c") == Judgement.NEGATIVE
     assert resolver.get_judgement("a", "d") == Judgement.POSITIVE
     assert resolver.get_canonical("a") == resolver.get_canonical("b")
@@ -204,7 +214,6 @@ def test_native_xref_live_queue(tmp_path, db_session, resolver):
             db_session,
             store,
             work,
-            blocker_options={"backend": "native", "ranking": "normalized"},
             heuristic=accept,
             auto_threshold=0.9,
         )
@@ -230,7 +239,6 @@ def test_native_xref_limit_and_skips(index_path, db_session, resolver):
             db_session,
             store,
             index_path,
-            blocker_options={"backend": "native", "max_candidates": 2},
             limit=1,
             min_threshold=0.0,
         )
@@ -238,44 +246,12 @@ def test_native_xref_limit_and_skips(index_path, db_session, resolver):
         assert pairs == [{"a", "c"}]
 
 
-def test_xref_invalid_ranking_options(tmp_path, db_session, resolver):
-    import pytest
-
-    store = MemoryStore(Dataset.make({"name": "test"}), resolver.linker)
-    for options, message in [
-        ({"backend": "native", "ranking": "idf"}, "ER scoring"),
-        ({"backend": "native", "ranking": "unknown"}, "ER scoring"),
-        ({"backend": "duckdb", "ranking": "normalized"}, "native blocker"),
-    ]:
-        with pytest.raises(ValueError, match=message):
-            xref(
-                resolver,
-                db_session,
-                store,
-                tmp_path,
-                scored=False,
-                blocker_options=options,
-            )
-
-
-def test_xref_cli_native_options(tmp_path, monkeypatch):
+def test_xref_cli(tmp_path):
     from click.testing import CliRunner
 
     from nomenklatura.cli import cli
 
-    path = tmp_path / "input.ftm.json"
-    path.write_text("")
-    runner = CliRunner()
-    args = ["xref", str(path), "--data-path", str(tmp_path), "--ranking", "saturated"]
-    assert runner.invoke(cli, args).exit_code == 2
-    args += ["--blocker", "native"]
-    assert runner.invoke(cli, [*args, "--unscored"]).exit_code == 2
-    options = {}
-
-    def capture(*args, **kwargs):
-        options.update(kwargs["blocker_options"])
-
-    monkeypatch.setattr("nomenklatura.cli.run_xref", capture)
-    result = runner.invoke(cli, args)
-    assert result.exit_code == 0, (result.exception, result.output)
-    assert options == {"backend": "native", "ranking": "saturated"}
+    result = CliRunner().invoke(cli, ["xref", "--help"])
+    assert result.exit_code == 0
+    for option in ("--ranking", "--blocker", "--unscored"):
+        assert option not in result.output

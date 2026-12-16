@@ -54,9 +54,7 @@ def baseline(target: Path, subject: Path, output: Path) -> None:
     idx = Index(
         NameView(target, "pl_krs", True),
         output,
-        {"memory": 3000, "max_candidates": 200},
     )
-    idx.con.execute("SET threads=3")
     try:
         start = perf_counter()
         idx.build()

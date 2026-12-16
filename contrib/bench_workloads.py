@@ -119,7 +119,7 @@ def run(args, root, stack):
                 )
         subject = view("subjects", NativeLinker())
         target = view("targets", NativeLinker())
-        idx = Index(target, root / "index", {"memory": 128})
+        idx = Index(target, root / "index")
         stack.callback(idx.close)
         phase.last = time.perf_counter()
         idx.build()
