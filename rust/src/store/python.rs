@@ -1,7 +1,9 @@
+use super::projection::Projection;
 use super::{EntityIndex, Group, Row, Selection};
-use crate::python::{ClusterIndex, Pool, index_error};
+use crate::python::{ClusterIndex, Pool, index_error, shared_pool};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
 
 #[pyclass(name = "EntityIndex", module = "nomenklatura._core")]
@@ -82,6 +84,46 @@ impl PyEntityIndex {
         Ok(self.inner()?.scope(&datasets))
     }
 
+    /// Scan a frozen graph once. Only cross into Python at batch boundaries.
+    #[allow(clippy::too_many_arguments)]
+    fn _project(
+        &self,
+        py: Python<'_>,
+        linker: &ClusterIndex,
+        live: bool,
+        external: bool,
+        scope: &[u8],
+        matchable: BTreeSet<String>,
+        ancestors: HashMap<String, Vec<String>>,
+        properties: HashSet<String>,
+        consume: Py<PyAny>,
+    ) -> PyResult<()> {
+        let handle = shared_pool(py, self, linker)?;
+        let names = &handle.0;
+        let db = self.inner()?;
+        let selection = Selection {
+            clusters: &linker.clusters,
+            live,
+            datasets: Some(scope),
+            external,
+        };
+        let model = Projection {
+            matchable,
+            ancestors,
+            properties,
+        };
+        py.detach(|| {
+            db.project(names, &selection, &model, |batch| {
+                Python::attach(|py| consume.call1(py, (batch,)))?;
+                Ok(())
+            })
+        })
+        .map_err(|err| match err.downcast::<PyErr>() {
+            Ok(err) => *err,
+            Err(err) => index_error(err),
+        })
+    }
+
     #[pyo3(signature=(ids, linker, live, external, scope=None))]
     fn read_clusters(
         &self,
@@ -92,12 +134,7 @@ impl PyEntityIndex {
         external: bool,
         scope: Option<&[u8]>,
     ) -> PyResult<(Vec<Group>, usize)> {
-        if !self.pool.is(&linker.pool) {
-            return Err(PyValueError::new_err(
-                "linker and store must share an identifier pool",
-            ));
-        }
-        let handle = self.pool.try_borrow(py)?;
+        let handle = shared_pool(py, self, linker)?;
         let names = &handle.0;
         let db = self.inner()?;
         let selection = Selection {

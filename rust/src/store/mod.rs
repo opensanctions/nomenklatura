@@ -1,8 +1,8 @@
 //! Immutable source records. Persistent ordinals are translated to the current
 //! linker's pool on open. Neither canonical IDs nor resolved edges go on disk.
 
+#[cfg(feature = "python")]
 mod projection;
-pub(crate) use projection::Projection;
 #[cfg(feature = "python")]
 pub(crate) mod python;
 

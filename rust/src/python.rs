@@ -1,7 +1,6 @@
 mod linker;
 mod pairs;
 use crate::blocker::{PostingIndex, SubjectTerm, Term};
-use crate::store::Selection;
 use crate::store::python::PyEntityIndex;
 pub(crate) use linker::{ClusterIndex, Pool};
 use pairs::PairQueue;
@@ -137,34 +136,6 @@ impl PyBlockerIndex {
         py.detach(|| i.search(&subjects, false, posting_budget, limit))
             .map_err(index_error)
     }
-    #[allow(clippy::too_many_arguments)]
-    fn _build_store(
-        &mut self,
-        py: Python<'_>,
-        store: &PyEntityIndex,
-        linker: &ClusterIndex,
-        live: bool,
-        external: bool,
-        scope: &[u8],
-        metadata: crate::tokenizer::Metadata,
-        parts: Vec<Key>,
-        experiments: Vec<String>,
-    ) -> PyResult<(f64, f64, f64)> {
-        let tokenizer = crate::tokenizer::Tokenizer::new(metadata, parts, experiments)
-            .map_err(PyValueError::new_err)?;
-        let db = store.inner()?;
-        let pool = shared_pool(py, store, linker)?;
-        let names = &pool.0;
-        let selection = Selection {
-            clusters: &linker.clusters,
-            live,
-            external,
-            datasets: Some(scope),
-        };
-        let index = self.inner()?;
-        py.detach(|| tokenizer.build(db, names, &selection, index))
-            .map_err(index_error)
-    }
     fn queue(&mut self, py: Python<'_>, max_pairs: usize) -> PyResult<PairQueue> {
         let index = self.inner()?;
         let pairs = py
@@ -208,7 +179,7 @@ impl PyBlockerIndex {
     }
 }
 
-fn shared_pool<'py>(
+pub(crate) fn shared_pool<'py>(
     py: Python<'py>,
     store: &'py PyEntityIndex,
     linker: &ClusterIndex,

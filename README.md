@@ -138,8 +138,13 @@ and stops after `limit` suggestions. For internal deduplication,
 `index.pairs(max_pairs)` now yields `(left_entity, right_entity, retrieval_score)`.
 The iterator reads each pair against the current graph so merges between
 yields are visible. The raw queue budget includes pairs skipped because
-of existing judgements. The [native tokenization experiment](plans/native-tokenization.md)
-uses this iterator with the frozen sanctions snapshot.
+of existing judgements.
+
+With a redb store and native linker, xref builds the index from
+[projected property values](plans/native-tokenization.md). Python uses
+Rigour to normalize literal names and emits name parts, exact identifiers
+and full dates. Other stores and enrichment use the full FtM tokenizer.
+Enrichment applies the same rules to targets and subjects.
 
 ```python
 from contextlib import closing

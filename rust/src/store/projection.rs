@@ -3,7 +3,8 @@ use super::{ABSENT, EntityIndex, IdentifierPool, RECORDS, Result, SCHEMAS, Selec
 use redb::{ReadableDatabase, ReadableTable};
 use std::collections::{BTreeSet, HashMap, HashSet};
 
-#[derive(Default)]
+pub(crate) type Projected = (String, String, Vec<(String, String)>);
+
 pub(crate) struct Projection {
     pub matchable: BTreeSet<String>,
     pub ancestors: HashMap<String, Vec<String>>,
@@ -16,14 +17,15 @@ impl EntityIndex {
         pool: &IdentifierPool,
         selection: &Selection<'_>,
         model: &Projection,
-        mut emit: impl FnMut(&str, &str, &[(String, String)]) -> Result<()>,
+        mut emit: impl FnMut(Vec<Projected>) -> Result<()>,
     ) -> Result<()> {
         self.readable()?;
         let tx = self.db.begin_read()?;
         let schemas = tx.open_table(SCHEMAS)?;
         let records = tx.open_table(RECORDS)?;
         let mut seen = vec![false; pool.len()];
-        let mut values = Vec::new();
+        const BATCH: usize = 5000;
+        let mut batch = Vec::with_capacity(BATCH);
         for name in &model.matchable {
             let Some(code) = self.dict.labels.lookup(name) else {
                 continue;
@@ -39,7 +41,7 @@ impl EntityIndex {
                     continue;
                 }
                 let mut effective: Option<&str> = None;
-                values.clear();
+                let mut values = Vec::new();
                 for member in selection.clusters.members_or_self(first) {
                     let Some(&local) = self.dict.local.get(member.index()) else {
                         continue;
@@ -76,9 +78,15 @@ impl EntityIndex {
                 if let Some(schema) = effective
                     && model.matchable.contains(schema)
                 {
-                    emit(key, schema, &values)?;
+                    batch.push((key.to_owned(), schema.to_owned(), values));
+                    if batch.len() == BATCH {
+                        emit(std::mem::replace(&mut batch, Vec::with_capacity(BATCH)))?;
+                    }
                 }
             }
+        }
+        if !batch.is_empty() {
+            emit(batch)?;
         }
         Ok(())
     }
