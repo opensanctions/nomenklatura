@@ -132,28 +132,13 @@ def worker(args):
             ids.update(entity_id.encode() + b"\0")
     print(args.variant, stats, dict(times), flush=True)
     t, c = phase("rank")
-    if args.ids:
-        pairs = idx.top_pairs(125000)
-        index.close()
-
-        def resolved():
-            for a, b, score in pairs:
-                counts["raw"] += 1
-                a, b = linker.get_canonical(a), linker.get_canonical(b)
-                if linker.check_candidate(a, b):
-                    left, right = view.get_entities_aligned([a, b])
-                    if left is not None and right is not None:
-                        yield left, right, score
-
-        iterator = resolved()
-    else:
-        queue = index._queue(125000)
-        iterator = index._resolve(queue)
+    queue = index._queue(125000)
+    iterator = index._resolve(queue)
     times["rank"] = time.perf_counter() - t
     times["rank_cpu"] = time.process_time() - c
     print("rank", times["rank"], flush=True)
     config = DefaultAlgorithm.default_config()
-    output = args.work / (args.variant + ("-ids" if args.ids else "") + ".csv")
+    output = args.work / f"{args.variant}.csv"
     counts = Counter()
     digest = hashlib.sha256()
     t, c = phase("consume")
@@ -192,9 +177,7 @@ def worker(args):
             )
             digest.update(repr((a.id, b.id, score)).encode())
 
-    if not args.ids:
-        times["checks"], times["reads"] = queue.timings()
-        counts["raw"] = queue.consumed
+    counts["raw"] = queue.consumed
     times["consume"] = time.perf_counter() - t
     times["consume_cpu"] = time.process_time() - c
     print(
@@ -219,7 +202,6 @@ if __name__ == "__main__":
     p.add_argument(
         "--prepare", type=Path, help="Pack the frozen sanctions DuckDB table once"
     )
-    p.add_argument("--ids", action="store_true")
     p.add_argument("--worker", action="store_true", help=argparse.SUPPRESS)
     args = p.parse_args()
     if (args.variant is None) == (args.prepare is None):
