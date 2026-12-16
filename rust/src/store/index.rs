@@ -12,7 +12,7 @@ const LABELS: TableDefinition<u32, &str> = TableDefinition::new("labels");
 const INCOMING: TableDefinition<(u32, u32), ()> = TableDefinition::new("incoming");
 pub(super) const SCHEMAS: TableDefinition<(u32, u32), ()> = TableDefinition::new("schemata");
 const META: TableDefinition<&str, u32> = TableDefinition::new("entity_metadata");
-const VERSION: u32 = 2;
+const VERSION: u32 = 3;
 
 pub struct EntityIndex {
     pub(super) db: Database,
@@ -274,6 +274,23 @@ mod tests {
     use super::*;
 
     #[test]
+    fn rejects_previous_codec_before_reading_records() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("v2.redb");
+        let db = Database::create(&path)?;
+        let tx = db.begin_write()?;
+        tx.open_table(META)?.insert("version", 2)?;
+        tx.commit()?;
+        drop(db);
+        let result = EntityIndex::open(&path, &mut IdentifierPool::default());
+        assert_eq!(
+            result.err().unwrap().to_string(),
+            "incompatible entity index, rebuild it"
+        );
+        Ok(())
+    }
+
+    #[test]
     fn immutable_index_remaps_identifiers_on_reopen() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("entities.redb");
@@ -288,7 +305,7 @@ mod tests {
             Some("".into()),
             Some("2025".into()),
             true,
-            "sid".into(),
+            "0123456789abcdef0123456789abcdef01234567".into(),
             None,
             Some("test".into()),
             true,
