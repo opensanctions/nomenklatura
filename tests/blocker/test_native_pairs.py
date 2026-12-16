@@ -246,7 +246,7 @@ def test_qids_are_consumer_policy(tmp_path, resolver, db_session):
         assert list(resolver.get_candidates()) == []
 
 
-def test_queue_survives_close_and_reopen(tmp_path):
+def test_queue_survives_index_close(tmp_path):
     rows = [
         (k, "Person", [("np", w)])
         for k, w in zip("abcd", ["same", "same", "same", "other"], strict=True)
@@ -260,6 +260,4 @@ def test_queue_survives_close_and_reopen(tmp_path):
             index.finalize()
             queue = index.queue(3)
         results.append(list(queue))
-        with closing(BlockerIndex.open(path)) as reopened:
-            assert list(reopened.queue(3)) == results[-1]
     assert len(results[0]) == 3 and results[0] == results[1]

@@ -42,6 +42,7 @@ def test_live_reads(tmp_path: Path, resolver):
     store = RedbStore(all_data, resolver.linker, path)
     try:
         view = store.default_view()
+        assert view.get_entity("a").get("name") == ["A"]
         assert view.get_entity("d").get("parent") == ["b"]
         assert view.get_entity("missing") is None
         assert not view.has_entity("e")

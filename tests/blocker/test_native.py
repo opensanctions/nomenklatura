@@ -23,20 +23,12 @@ def test_native_retrieval(tmp_path: Path):
         idx.add_batch(order)
         idx.finalize()
         assert idx.ids(0, 2) == [r[0] for r in order[:2]]
-        assert idx.neighbours_batch(["a", "z", "b"], 2) == [
-            [],
-            [("a", pytest.approx(log(2) * (1 / 3) ** 0.125))],
-            [],
-        ]
-        assert idx.neighbours_batch(["a"], 3) == [
-            [("z", pytest.approx(log(2) * (1 / 3) ** 0.125))]
-        ]
+        score = pytest.approx(log(2) * (1 / 3) ** 0.125)
+        assert list(idx.queue(1)) == [("z", "a", score)]
+        assert idx.search_batch(rows[:3]) == [[("a", score)], [("z", score)], []]
         assert idx.search_batch(
             [("x", "Person", []), ("q", "Company", [("np", "rare")])]
         ) == [[], []]
-        with pytest.raises(ValueError):
-            idx.neighbours_batch(["unknown"])
-        assert idx.top_pairs(1, posting_budget=2)[0][:2] == ("z", "a")
         idx.close()
         idx.close()
         with pytest.raises(ValueError):
@@ -55,8 +47,8 @@ def test_zero_mass_and_ties(tmp_path: Path):
         ("a", "Person", terms),
         ("b", "Person", terms[:1]),
     ]
-    assert index.search_batch(subjects, limit=1) == [
-        [("a", pytest.approx(log(1.5)))],
+    assert index.search_batch(subjects) == [
+        [("a", pytest.approx(log(1.5))), ("z", pytest.approx(log(1.5)))],
         [("z", pytest.approx(log(1.5)))],
         [],
     ]
@@ -87,52 +79,31 @@ def test_native_ftm(tmp_path: Path):
     index.close()
 
 
-def test_replay_reads_merged_entities(resolver):
-    import json
-    import sqlite3
-
-    from contrib.blocker_replay import ReplayStore
-    from nomenklatura import Judgement
-
-    db = sqlite3.connect(":memory:")
-    db.execute("CREATE TABLE entities(id TEXT,payload TEXT)")
-    for i, prop, value in [
-        ("a", "name", "Alpha"),
-        ("b", "name", "Beta"),
-        ("c", "name", "Owner"),
-        ("c", "parent", "a"),
-    ]:
-        db.execute(
-            "INSERT INTO entities VALUES (?,?)",
+def test_retrieval_limits_and_one_sided_pairs(tmp_path):
+    # The last two records both nominate the first 50, never one another.
+    rows = [(f"a{i:02}", "Person", [("np", "tie")]) for i in range(52)]
+    rows.extend((f"b{i:03}", "Person", [("np", "common")]) for i in range(101))
+    with closing(
+        BlockerIndex.create(tmp_path / "limits.redb", [("Person", "Person")])
+    ) as index:
+        index.add_batch(rows)
+        index.finalize()
+        ties, common = index.search_batch(
             [
-                i,
-                json.dumps(
-                    [
-                        prop,
-                        "Company",
-                        value,
-                        "test",
-                        None,
-                        None,
-                        None,
-                        i + prop,
-                        None,
-                        None,
-                    ]
-                ),
-            ],
+                ("q", "Person", [("np", "tie")]),
+                ("r", "Person", [("np", "common")]),
+            ]
         )
-    store = ReplayStore(Dataset.make({"name": "test"}), resolver.linker, db)
-    assert store.get_entity("a").get("name") == ["Alpha"]
-    merged = resolver.decide("a", "b", Judgement.POSITIVE)
-    assert set(store.get_entity(merged.id).get("name")) == {"Alpha", "Beta"}
-    assert store.get_entity("c").get("parent") == [merged.id]
-    db.close()
+        assert [key for key, _ in ties] == [key for key, _, _ in rows[:50]]
+        assert common == []
+        pairs = {(a, b) for a, b, _ in index.queue(2000)}
+        assert ("a51", "a00") in pairs
+        assert ("a51", "a50") not in pairs
+        assert len(pairs) == 52 * 51 // 2 - 1
 
 
 def test_top_pairs_bounded_union(tmp_path: Path):
     # Three identical records plus a background document for nonzero IDF.
-    # With one neighbour per record, a-b is reciprocal and a-c is one-sided.
     rows = [
         (key, "Person", [("np", "shared" if key != "d" else "other")]) for key in "abcd"
     ]
@@ -144,9 +115,7 @@ def test_top_pairs_bounded_union(tmp_path: Path):
             score = pytest.approx(log(4 / 3))
             expected = [("b", "a", score), ("c", "a", score), ("c", "b", score)]
             for k in (0, 1, 2, 3, 10):
-                assert index.top_pairs(k) == expected[:k]
-            assert index.top_pairs(10, limit=1) == expected[:2]
-            assert index.top_pairs(10, posting_budget=2) == []
+                assert list(index.queue(k)) == expected[:k]
         finally:
             index.close()
 
@@ -172,29 +141,22 @@ def test_ranking_arithmetic(tmp_path):
     expected = saturated * cosine**0.25
     for i, order in enumerate((rows, rows[::-1])):
         path = tmp_path / f"order-{i}.redb"
-        idx = BlockerIndex.create(path, [("Person", "Person")])
-        try:
+        with closing(BlockerIndex.create(path, [("Person", "Person")])) as idx:
             for row in order:
                 idx.add_batch([row])
             idx.finalize()
-            before = idx.top_pairs(20)
-        finally:
-            idx.close()
-        with closing(BlockerIndex.open(path, cache_mb=8)) as reader:
-            assert reader.top_pairs(20) == before
+            before = list(idx.queue(20))
             assert len(before) == 6
             assert before[0] == ("b", "a", pytest.approx(expected))
             if i == 0:
                 reference = before
             else:
                 assert before == reference
-            left, right, empty = reader.neighbours_batch(["a", "b", "e"])
+            left, right, empty = idx.search_batch([rows[0], rows[1], rows[4]])
             assert dict(left)["b"] == dict(right)["a"] == before[0][2]
             assert empty == []
-            assert reader.search_batch([("a", "Person", a)]) == [left]
-            assert reader.neighbours_batch(["a"]) == [left]
         with pytest.raises(ValueError, match="closed"):
-            reader.stats()
+            idx.stats()
 
 
 def test_rank_before_truncation(tmp_path):
@@ -210,6 +172,6 @@ def test_rank_before_truncation(tmp_path):
             ]
         )
         idx.finalize()
-        assert idx.top_pairs(1)[0][:2] == ("d", "c")
+        assert next(idx.queue(1))[:2] == ("d", "c")
     finally:
         idx.close()

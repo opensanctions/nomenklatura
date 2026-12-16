@@ -16,16 +16,13 @@ pub type Matches = Vec<(String, f64)>;
 type Counters = HashMap<&'static str, u64>;
 
 const IDS: TableDefinition<&str, u32> = TableDefinition::new("ids");
-const SCHEMA: TableDefinition<&str, u32> = TableDefinition::new("schema");
-const COMPAT: TableDefinition<(u32, u32), u8> = TableDefinition::new("compat");
-const VOCAB: TableDefinition<(&str, &str), (u32, u32, f64)> = TableDefinition::new("vocab");
-const META: TableDefinition<&str, u64> = TableDefinition::new("meta");
+const POSTING_BUDGET: usize = 100;
+const MAX_NEIGHBOURS: usize = 50;
 const DOCS: TableDefinition<u32, (&str, u32, f64)> = TableDefinition::new("docs");
 const FORWARD: TableDefinition<u32, &[u8]> = TableDefinition::new("forward");
 const POSTINGS: TableDefinition<u32, &[u8]> = TableDefinition::new("postings");
 const TERMS: TableDefinition<(&str, &str), u32> = TableDefinition::new("terms");
 const INVERT: MultimapTableDefinition<u32, u32> = MultimapTableDefinition::new("invert");
-const VERSION: u64 = 1;
 
 fn invalid(msg: &str) -> Error {
     Error::new(ErrorKind::InvalidData, msg)
@@ -61,7 +58,6 @@ fn score(common: f64, product: f64, hits: &mut [Weight]) -> f64 {
     (evidence * cosine.sqrt().sqrt() * 1e12).round() / 1e12
 }
 
-// Derived from the vocabulary on both build and reopen, without a format change.
 fn category(field: &str) -> u8 {
     match field {
         "name" | "np" | "sy" => 0,
@@ -89,7 +85,6 @@ pub struct BlockerIndex {
     weights: Vec<Weight>,
     schemas: HashMap<String, u32>,
     compatible: HashSet<(u32, u32)>,
-    memory: Option<Vec<Vec<u8>>>,
     stats: Counters,
 }
 
@@ -101,7 +96,6 @@ impl BlockerIndex {
             weights: vec![],
             schemas: HashMap::new(),
             compatible: HashSet::new(),
-            memory: None,
             stats: Counters::new(),
         }
     }
@@ -192,19 +186,11 @@ impl BlockerIndex {
         let mut weights = vec![Weight::default(); terms.len()? as usize];
         let tx = self.db.begin_write()?;
         {
-            let mut vocab = tx.open_table(VOCAB)?;
+            let mut vocab = tx.open_table(TERMS)?;
             let mut lists = tx.open_table(POSTINGS)?;
             let mut entity = tx.open_table(DOCS)?;
             let mut lookup = tx.open_table(IDS)?;
             let mut vectors = tx.open_table(FORWARD)?;
-            let mut schema = tx.open_table(SCHEMA)?;
-            let mut compat = tx.open_table(COMPAT)?;
-            for (name, &i) in &self.schemas {
-                schema.insert(name.as_str(), i)?;
-            }
-            for &pair in &self.compatible {
-                compat.insert(pair, 1)?;
-            }
             // Assign final IDs in lexical token order, independently of input order.
             for (rank, entry) in terms.iter()?.enumerate() {
                 let (key, old) = entry?;
@@ -218,7 +204,7 @@ impl BlockerIndex {
                     rank: term,
                     category: category(key.value().1),
                 };
-                vocab.insert(key.value(), (term, df, idf))?;
+                vocab.insert(key.value(), term)?;
                 let mut bytes = Vec::with_capacity(df as usize * 4);
                 for doc in rows {
                     bytes.extend(doc?.value().to_le_bytes());
@@ -239,78 +225,28 @@ impl BlockerIndex {
                 lookup.insert(id, doc)?;
                 vectors.insert(doc, pack(v.into_iter().map(|w| w.rank)).as_slice())?;
             }
-            let mut meta = tx.open_table(META)?;
-            meta.insert("version", VERSION)?;
-            meta.insert("entities", n)?;
-            meta.insert("terms", terms.len()?)?;
-            meta.insert("postings", postings.len()?)?;
         }
+        let counts = [
+            ("entities", n),
+            ("terms", terms.len()?),
+            ("postings", postings.len()?),
+        ];
         tx.commit()?;
         weights.sort_unstable_by_key(|w| w.rank);
+        self.stats.extend(counts);
         self.weights = weights;
         drop(read);
         self.stage = None;
         Ok(())
     }
 
-    pub fn open(path: &Path, cache_mb: usize, memory: bool) -> Result<Self> {
-        let mut builder = Database::builder();
-        builder.set_cache_size(
-            cache_mb
-                .checked_mul(1 << 20)
-                .ok_or_else(|| invalid("cache overflow"))?,
-        );
-        let db = builder.open(path)?;
-        let tx = db.begin_read()?;
-        let meta = tx.open_table(META)?;
-        if meta.get("version")?.map(|v| v.value()) != Some(VERSION) {
-            return Err(invalid("incompatible index").into());
+    pub fn stats(&self) -> Result<Counters> {
+        if self.stage.is_some() {
+            return Err(invalid("index not finalized").into());
         }
-        let mut idx = Self::new(db);
-        for item in tx.open_table(SCHEMA)?.iter()? {
-            let (s, i) = item?;
-            idx.schemas.insert(s.value().to_owned(), i.value());
-        }
-        for item in tx.open_table(COMPAT)?.iter()? {
-            idx.compatible.insert(item?.0.value());
-        }
-        for item in tx.open_table(VOCAB)?.iter()? {
-            let (key, value) = item?;
-            let (rank, df, idf) = value.value();
-            if rank as usize != idx.weights.len() {
-                return Err(invalid("bad vocabulary").into());
-            }
-            idx.weights.push(Weight {
-                rank,
-                df,
-                idf,
-                category: category(key.value().1),
-            });
-        }
-        if memory {
-            let mut vectors = Vec::new();
-            for entry in tx.open_table(FORWARD)?.iter()? {
-                vectors.push(entry?.1.value().to_vec());
-            }
-            idx.memory = Some(vectors);
-        }
-        Ok(idx)
+        Ok(self.stats.clone())
     }
 
-    pub fn stats(&self) -> Result<Counters> {
-        let mut result = self.stats.clone();
-        let tx = self.db.begin_read()?;
-        let meta = tx.open_table(META)?;
-        for k in ["entities", "terms", "postings"] {
-            result.insert(
-                k,
-                meta.get(k)?
-                    .ok_or_else(|| invalid("missing metadata"))?
-                    .value(),
-            );
-        }
-        Ok(result)
-    }
     pub fn ids(&self, start: u32, count: usize) -> Result<Vec<String>> {
         let tx = self.db.begin_read()?;
         let docs = tx.open_table(DOCS)?;
@@ -322,13 +258,8 @@ impl BlockerIndex {
     /// Keep only the best unordered pairs across both directed shortlists.
     /// The intersection and both masses use lexical term order, so reciprocal
     /// hits have the same score. Once evicted, a pair cannot re-enter the top K.
-    pub fn top_pairs(
-        &mut self,
-        max_pairs: usize,
-        budget: usize,
-        limit: usize,
-    ) -> Result<Vec<(String, String, f64)>> {
-        if max_pairs == 0 || budget == 0 || limit == 0 {
+    pub fn top_pairs(&mut self, max_pairs: usize) -> Result<Vec<(String, String, f64)>> {
+        if max_pairs == 0 {
             return Ok(vec![]);
         }
         let count = self.stats()?["entities"];
@@ -339,7 +270,7 @@ impl BlockerIndex {
                 .into_iter()
                 .map(|id| (id, String::new(), vec![]))
                 .collect();
-            let lists = self.search(&queries, true, budget, limit)?;
+            let lists = self.search(&queries, true)?;
             for ((source, _, _), matches) in queries.into_iter().zip(lists) {
                 for (target, score) in matches {
                     // Nonnegative finite scores sort in the same order as their bits.
@@ -369,15 +300,13 @@ impl BlockerIndex {
             .collect())
     }
 
-    pub fn search(
-        &mut self,
-        queries: &[Entity],
-        internal: bool,
-        budget: usize,
-        limit: usize,
-    ) -> Result<Vec<Matches>> {
+    pub fn search_batch(&mut self, subjects: &[Entity]) -> Result<Vec<Matches>> {
+        self.search(subjects, false)
+    }
+
+    fn search(&mut self, queries: &[Entity], internal: bool) -> Result<Vec<Matches>> {
         let tx = self.db.begin_read()?;
-        let vocab = tx.open_table(VOCAB)?;
+        let vocab = tx.open_table(TERMS)?;
         let docs = tx.open_table(DOCS)?;
         let postings = tx.open_table(POSTINGS)?;
         let forward = tx.open_table(FORWARD)?;
@@ -406,7 +335,7 @@ impl BlockerIndex {
             } else {
                 for (field, token) in keys {
                     if let Some(value) = vocab.get((token.as_str(), field.as_str()))? {
-                        terms.push(value.value().0);
+                        terms.push(value.value());
                     }
                 }
                 terms.sort_unstable();
@@ -421,10 +350,10 @@ impl BlockerIndex {
                 .map(|&i| self.weights[i as usize].idf)
                 .sum::<f64>();
             let mut results = vec![];
-            if mass > 0.0 && limit > 0 {
+            if mass > 0.0 {
                 let mut order = terms.clone();
                 order.sort_unstable_by_key(|&i| (self.weights[i as usize].df, i));
-                let mut left = budget;
+                let mut left = POSTING_BUDGET;
                 let mut candidates = HashSet::new();
                 for term in order {
                     let df = self.weights[term as usize].df as usize;
@@ -445,17 +374,11 @@ impl BlockerIndex {
                         continue;
                     }
                     lookups += 1;
-                    let disk;
-                    let raw = if let Some(v) = &self.memory {
-                        v[doc as usize].as_slice()
-                    } else {
-                        disk = forward.get(doc)?.ok_or_else(|| invalid("missing vector"))?;
-                        disk.value()
-                    };
+                    let vector = forward.get(doc)?.ok_or_else(|| invalid("missing vector"))?;
                     hits.clear();
                     let mut common = 0.0;
                     let mut query = terms.iter().copied().peekable();
-                    for t in unpack(raw) {
+                    for t in unpack(vector.value()) {
                         while query.peek().is_some_and(|&q| q < t) {
                             query.next();
                         }
@@ -473,7 +396,7 @@ impl BlockerIndex {
                     results.push((target.to_owned(), score));
                 }
                 results.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
-                results.truncate(limit);
+                results.truncate(MAX_NEIGHBOURS);
             }
             output.push(results);
         }
@@ -507,43 +430,29 @@ mod tests {
                 .add_batch(&[row("b", &["common"]), row("a", &[])])
                 .is_err()
         );
-        index.add_batch(&[
-            row("b", &["common"]),
-            row("c", &["common"]),
-            row("d", &["other"]),
-        ])?;
+        let background: Vec<_> = (0..99)
+            .map(|i| row(&format!("b{i}"), &["common"]))
+            .collect();
+        index.add_batch(&background)?;
         index.finalize()?;
-        assert_eq!(index.stats()?["postings"], 6);
+        assert_eq!(index.stats()?["postings"], 102);
         assert!(index.add_batch(&[]).is_err());
-        drop(index);
-        for in_memory in [false, true] {
-            let mut reader = BlockerIndex::open(&path, 64, in_memory)?;
-            let q = row("m", &["common", "rare", "absent"]);
-            assert!(reader.search(std::slice::from_ref(&q), false, 1, 50)?[0].is_empty());
-            let matches = reader.search(&[q], false, 2, 50)?;
-            assert_eq!(matches[0][0].0, "z");
-            assert_eq!(matches[0][1].0, "a");
-            assert!(matches[0][1].1 < matches[0][0].1);
-            assert_eq!(reader.stats()?["reads"], 2);
-            assert_eq!(reader.stats()?["lookups"], 2);
-        }
+        let matches = index.search_batch(&[row("m", &["common", "rare", "absent"])])?;
+        assert_eq!(matches[0][0].0, "z");
+        assert_eq!(matches[0][1].0, "a");
+        assert!(matches[0][1].1 < matches[0][0].1);
+        assert_eq!(index.stats()?["reads"], 2);
+        assert_eq!(index.stats()?["lookups"], 2);
         Ok(())
     }
 
     #[test]
-    fn reject_interrupted_and_incompatible_files() -> Result<()> {
+    fn reject_existing_or_unfinished_index() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("bad.redb");
         let index = BlockerIndex::create(&path, &[])?;
         assert!(BlockerIndex::create(&path, &[]).is_err());
-        drop(index);
-        assert!(BlockerIndex::open(&path, 64, false).is_err());
-        let db = Database::open(&path)?;
-        let tx = db.begin_write()?;
-        tx.open_table(META)?.insert("version", VERSION + 1)?;
-        tx.commit()?;
-        drop(db);
-        assert!(BlockerIndex::open(&path, 64, false).is_err());
+        assert!(index.stats().is_err());
         Ok(())
     }
 }
