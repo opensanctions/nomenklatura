@@ -174,7 +174,10 @@ def test_paged_incoming_links(tmp_path: Path):
         store.close()
 
 
-def test_parquet_parity(tmp_path: Path, test_dataset, donations_json, resolver):
+@pytest.mark.parametrize("grouped", [True, False])
+def test_parquet_parity(
+    tmp_path: Path, test_dataset, donations_json, resolver, grouped
+):
     import duckdb
 
     from nomenklatura.store.duckdb_batch import DuckDBBatchStore
@@ -185,9 +188,18 @@ def test_parquet_parity(tmp_path: Path, test_dataset, donations_json, resolver):
         _load_statements(conn, test_dataset, donations_json)
         path = tmp_path / "donations.redb"
         parquet = tmp_path / "input.parquet"
-        conn.execute("COPY statements TO ? (FORMAT PARQUET)", [str(parquet)])
+        query = "SELECT * FROM statements"
+        if grouped:
+            query += " ORDER BY entity_id, prop, id DESC"
+        conn.execute(f"COPY ({query}) TO ? (FORMAT PARQUET)", [str(parquet)])
         conn.read_parquet(str(parquet)).create_view("source_rows")
-        build_from_relation(path, conn, "source_rows", pool=resolver.linker.pool)
+        build_from_relation(
+            path,
+            conn,
+            "source_rows",
+            pool=resolver.linker.pool,
+            grouped_by_entity=grouped,
+        )
         store = RedbStore(test_dataset, resolver.linker, path)
         control = DuckDBBatchStore(test_dataset, resolver.linker, conn, "source_rows")
         try:
@@ -204,6 +216,13 @@ def test_parquet_parity(tmp_path: Path, test_dataset, donations_json, resolver):
                     for entity in view.entities(prefetch_nested=True)
                 }
 
+            if grouped:
+                for (entity_id,) in conn.execute(
+                    "SELECT DISTINCT entity_id FROM statements LIMIT 10"
+                ).fetchall():
+                    rows = store.index.get_many([entity_id])[0]
+                    ids = [row[8] for row in rows]
+                    assert ids == sorted(ids)
             reference = graph(expected)
             assert graph(actual) == reference
             first, second = list(reference)[:2]

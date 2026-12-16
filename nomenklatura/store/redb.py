@@ -78,12 +78,19 @@ def build_from_relation(
     relation: str,
     *,
     pool: IdentifierPool | None = None,
+    grouped_by_entity: bool = False,
 ) -> None:
-    """Read an NK statement table or Parquet view, keeping all scopes and external rows."""
+    """Load statements, preserving all scopes and external rows.
+
+    A single Zavod artifact already groups rows by entity. Its caller must
+    preserve scan order. Sort only within each group to match the general
+    query. The index rejects a source appearing in two separate groups.
+    """
     duck.validate_statement_relation(conn, relation)
-    result = conn.execute(
-        f"SELECT {STMT_COLUMNS} FROM {relation} s ORDER BY entity_id, id"
-    )
+    query = f"SELECT {STMT_COLUMNS} FROM {relation} s"
+    if not grouped_by_entity:
+        query += " ORDER BY entity_id, id"
+    result = conn.execute(query)
 
     def records() -> Iterator[tuple[str, EntityRow]]:
         # Construct FtM objects only on reads, after scope filtering.
@@ -120,7 +127,11 @@ def build_from_relation(
                     ),
                 )
 
-    _build(path, records(), pool)
+    def ordered() -> Iterator[tuple[str, EntityRow]]:
+        for _, group in groupby(records(), key=itemgetter(0)):
+            yield from sorted(group, key=lambda record: record[1][8])
+
+    _build(path, ordered() if grouped_by_entity else records(), pool)
 
 
 class RedbStore(Store[DS, SE]):
