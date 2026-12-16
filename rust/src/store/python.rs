@@ -7,11 +7,11 @@ use std::path::PathBuf;
 #[pyclass(name = "EntityIndex", module = "nomenklatura._core")]
 pub(crate) struct PyEntityIndex {
     index: Option<EntityIndex>,
-    pool: Py<Pool>,
+    pub(crate) pool: Py<Pool>,
 }
 
 impl PyEntityIndex {
-    fn inner(&self) -> PyResult<&EntityIndex> {
+    pub(crate) fn inner(&self) -> PyResult<&EntityIndex> {
         self.index
             .as_ref()
             .ok_or_else(|| PyValueError::new_err("EntityIndex is closed"))

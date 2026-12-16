@@ -58,7 +58,7 @@ impl Pool {
 pub(crate) struct ClusterIndex {
     pub(crate) pool: Py<Pool>,
     pub(crate) clusters: Clusters,
-    decisions: Judgements,
+    pub(crate) decisions: Judgements,
 }
 
 #[pymethods]

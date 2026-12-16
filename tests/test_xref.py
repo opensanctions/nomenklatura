@@ -128,7 +128,8 @@ def test_xref_skips_external_pairs(
 
 def test_xref_live_decisions(tmp_path, db_session, resolver, monkeypatch):
     """A fixed queue must see new transitive exclusions immediately after a merge."""
-    from nomenklatura.resolver import Identifier
+    from nomenklatura._core import PairQueue
+    from nomenklatura.blocker import Index
 
     dataset = Dataset.make({"name": "live"})
     store = MemoryStore(dataset, resolver.linker)
@@ -144,20 +145,17 @@ def test_xref_live_decisions(tmp_path, db_session, resolver, monkeypatch):
     db_session.checkpoint()
     assert resolver.check_candidate("a", "c")
 
-    class FrozenIndex:
+    class FrozenIndex(Index):
         def __init__(self, view, *args, **kwargs):
+            super().__init__(view, *args, **kwargs)
             assert view.store.linker is resolver.linker
             assert not resolver.linker.check_candidate("a", "c")
 
         def build(self):
             pass
 
-        def pairs(self, max_pairs):
-            for a, b in [("a", "b"), ("b", "c"), ("b", "d")]:
-                yield (Identifier.get(a), Identifier.get(b)), 1.0
-
-        def close(self):
-            pass
+        def _queue(self, max_pairs):
+            return PairQueue([("a", "b", 1.0), ("b", "c", 1.0), ("b", "d", 1.0)])
 
     monkeypatch.setattr("nomenklatura.xref.Index", FrozenIndex)
     xref(

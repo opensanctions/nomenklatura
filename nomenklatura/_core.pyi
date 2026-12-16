@@ -18,6 +18,22 @@ class PostingIndex:
 
 IndexRow = tuple[str, str, list[tuple[str, str]]]
 
+class PairQueue:
+    def __init__(self, pairs: list[tuple[str, str, float]]) -> None: ...
+    @property
+    def consumed(self) -> int: ...
+    def __iter__(self) -> PairQueue: ...
+    def __next__(self) -> tuple[str, str, float]: ...
+    def timings(self) -> tuple[float, float]: ...
+    def read_pair(
+        self,
+        store: EntityIndex,
+        linker: ClusterIndex,
+        live: bool,
+        external: bool,
+        scope: bytes,
+    ) -> tuple[str, Group, str, Group, float] | None: ...
+
 class BlockerIndex:
     """Immutable rare-first index. Each row is an ID, schema and field/token pairs."""
 
@@ -39,6 +55,18 @@ class BlockerIndex:
         posting_budget: int = 100,
         limit: int = 50,
     ) -> list[list[tuple[str, float]]]: ...
+    def queue(self, max_pairs: int) -> PairQueue: ...
+    def _build_store(
+        self,
+        store: EntityIndex,
+        linker: ClusterIndex,
+        live: bool,
+        external: bool,
+        scope: bytes,
+        metadata: dict[str, tuple[bool, str, list[str], dict[str, str]]],
+        parts: list[tuple[str, str]],
+        experiments: list[str],
+    ) -> tuple[float, float, float]: ...
     def top_pairs(
         self,
         max_pairs: int,
@@ -67,6 +95,8 @@ EntityRow = tuple[
     str | None,
     bool,
 ]
+
+Group = list[tuple[str, list[EntityRow]]]
 
 class EntityIndex:
     """Immutable raw entities, indexed by source, schema and raw reference."""

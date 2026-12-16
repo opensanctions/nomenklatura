@@ -20,3 +20,4 @@ hashbrown = { version = "0.17", default-features = false }
 pyo3 = { version = "0.30", optional = true }
 redb = "5"
 tempfile = "3"
+rigour-core = { git = "https://github.com/opensanctions/rigour.git", rev = "cd3ba6c836ba099b1067b25b36a1e473d942ee47" }
