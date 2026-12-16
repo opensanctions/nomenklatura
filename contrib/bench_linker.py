@@ -1,4 +1,4 @@
-"""Measure one in-memory backend per fresh process against a live-edge dump."""
+"""Measure one linker mode per fresh process against a live-edge dump."""
 
 import argparse
 import gc
@@ -16,7 +16,7 @@ from time import perf_counter
 import orjson
 
 from nomenklatura import Judgement, Linker
-from nomenklatura.resolver import LiveLinker, NativeLinker
+from nomenklatura.resolver import LiveLinker
 
 
 def rss():
@@ -58,11 +58,11 @@ def measure(args):
     gc.collect()
     baseline = rss()
     start = perf_counter()
-    if args.backend == "resolver":
+    if args.mode == "live":
         # Load the same native state as Resolver without the SQL storage costs.
         linker = LiveLinker.from_judgements(decisions(args, counts))
     else:
-        linker = NativeLinker() if args.backend == "native" else Linker({})
+        linker = Linker()
         for target, source, decision in decisions(args, counts):
             if decision == Judgement.POSITIVE:
                 linker.add(source, target)
@@ -72,7 +72,7 @@ def measure(args):
     peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
     if sys.platform != "darwin":
         peak *= 1024
-    stats = linker.stats() if isinstance(linker, NativeLinker) else {}
+    stats = linker.stats()
     # Do diagnostics after measuring RSS. Do not retain a second copy of the graph.
     samples = []
     sizes = Counter()
@@ -120,7 +120,7 @@ def measure(args):
         times["merge_us"] = round((perf_counter() - start) * 1e6 / len(samples), 3)
     n = stats.get("pool_ids", linked)
     return dict(
-        backend=args.backend,
+        mode=args.mode,
         probes={key: len(rows) for key, rows in probes.items()},
         rows=sum(counts.values()),
         edges=counts,
@@ -143,7 +143,7 @@ def measure(args):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("path", type=Path)
-    parser.add_argument("backend", choices=("python", "resolver", "native"))
+    parser.add_argument("mode", choices=("snapshot", "live"))
     limit = parser.add_mutually_exclusive_group()
     limit.add_argument("--limit", type=int, default=10_000)
     limit.add_argument("--all", action="store_const", const=None, dest="limit")

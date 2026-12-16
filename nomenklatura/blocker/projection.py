@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING
 from followthemoney import DS, SE, model
 from rigour.names import normalize_name
 
-from nomenklatura.resolver import LiveLinker, NativeLinker
+from nomenklatura.resolver import LiveLinker
 from nomenklatura.store.redb import RedbView
 
 if TYPE_CHECKING:
@@ -54,9 +54,9 @@ class XrefProjection:
     def scan(
         self,
         view: RedbView[DS, SE],
-        linker: NativeLinker[SE],
         consume: Callable[[list[ProjectedRow]], None],
     ) -> None:
+        linker = view.store.linker
         view.store.index._project(
             linker._index,
             isinstance(linker, LiveLinker),

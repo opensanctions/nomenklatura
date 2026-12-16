@@ -19,7 +19,7 @@ from zavod.meta import get_catalog
 from zavod.runtime.manifest import Manifest
 from zavod.store import get_store
 
-from nomenklatura.resolver import NativeLinker
+from nomenklatura.resolver import Linker
 
 
 class ReadProfile:
@@ -156,7 +156,7 @@ def main():
     print("OUTPUT", dest.parent)
     start = time.perf_counter()
     cpu = time.process_time()
-    linker = NativeLinker()
+    linker = Linker()
     with args.positives.open(newline="") as fh:
         for a, b in csv.reader(fh):
             linker.add(a, b)

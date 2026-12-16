@@ -77,7 +77,7 @@ def test_live_reads(tmp_path: Path, resolver):
     finally:
         store.close()
     # Reopen the same records with independent resolution.
-    fresh = RedbStore(all_data, Linker({}), path)
+    fresh = RedbStore(all_data, Linker(), path)
     assert fresh.default_view().get_entity("d").get("parent") == ["b"]
     fresh.close()
 
@@ -163,7 +163,7 @@ def test_paged_incoming_links(tmp_path: Path):
             for n in range(1100)
         ),
     )
-    store = RedbStore(dataset, Linker({}), path)
+    store = RedbStore(dataset, Linker(), path)
     try:
         view = store.default_view()
         assert not view.has_entity("absent")
@@ -242,7 +242,6 @@ def test_parquet_parity(
 
 
 def test_aligned_live_rollback(tmp_path: Path, resolver, db_session):
-    from nomenklatura.resolver import NativeLinker
 
     ds = Dataset.make({"name": "alpha"})
     path = tmp_path / "aligned.redb"
@@ -273,7 +272,7 @@ def test_aligned_live_rollback(tmp_path: Path, resolver, db_session):
             == before.clone(value=head).id
         )
         with pytest.raises(ValueError, match="pool"):
-            store.index.read_clusters(["a"], NativeLinker()._index, False, True)
+            store.index.read_clusters(["a"], Linker()._index, False, True)
         db_session.rollback()
         assert view.get_entity("d").get("parent") == ["b"]
         assert [e.id for e in view.get_entities_aligned(["b", "a"])] == ["b", "a"]

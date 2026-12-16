@@ -49,7 +49,7 @@ def test_streaming_and_empty_groups(dindex: Index, test_dataset):
 
 
 def test_index_xref(test_dataset: Dataset, dstore: SimpleMemoryStore, dindex: Index):
-    linker = Linker({})
+    linker = Linker()
     ostore = SimpleMemoryStore(test_dataset, linker)
     a = StatementEntity.from_data(
         test_dataset,

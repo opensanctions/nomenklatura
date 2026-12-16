@@ -18,7 +18,7 @@ from nomenklatura import Judgement, Resolver, duck
 from nomenklatura.blocker.index import Index
 from nomenklatura.db import make_session
 from nomenklatura.matching import DefaultAlgorithm
-from nomenklatura.resolver import NativeLinker
+from nomenklatura.resolver import Linker
 from nomenklatura.store.duckdb_batch import DuckDBBatchStore
 from nomenklatura.store.redb import RedbStore, build_from_relation
 
@@ -117,8 +117,8 @@ def run(args, root, stack):
                 db.execute(
                     "INSERT INTO targets SELECT * FROM raw_targets WHERE entity_id IN (SELECT entity_id FROM owners)"
                 )
-        subject = view("subjects", NativeLinker())
-        target = view("targets", NativeLinker())
+        subject = view("subjects", Linker())
+        target = view("targets", Linker())
         idx = Index(target, root / "index")
         stack.callback(idx.close)
         phase.last = time.perf_counter()

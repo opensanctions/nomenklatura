@@ -2,7 +2,7 @@ import getpass
 import logging
 from collections.abc import Generator, Iterable
 from datetime import timedelta
-from typing import Any, Generic, Literal
+from typing import Any, Generic
 
 from followthemoney import SE, Statement, ValueEntity
 from followthemoney.util import PathLike
@@ -25,12 +25,11 @@ from nomenklatura.db import Session
 from nomenklatura.judgement import Judgement
 from nomenklatura.resolver.edge import Edge
 from nomenklatura.resolver.identifier import Identifier, Pair, StrIdent
-from nomenklatura.resolver.linker import Linker
-from nomenklatura.resolver.native import (
+from nomenklatura.resolver.linker import (
     DecisionRow,
     IdentifierPool,
+    Linker,
     LiveLinker,
-    NativeLinker,
 )
 
 log = logging.getLogger(__name__)
@@ -134,22 +133,13 @@ class Resolver(Generic[SE]):
     def get_linker(
         self,
         *,
-        backend: Literal["python", "native"] = "python",
         pool: IdentifierPool | None = None,
     ) -> Linker[SE]:
         """Load a snapshot of positive clusters, optionally sharing native IDs.
 
         Each snapshot has independent cluster membership, even with a shared pool.
         """
-        linker: Linker[SE]
-        if backend == "native":
-            linker = NativeLinker(pool)
-        elif backend == "python" and pool is None:
-            linker = Linker({})
-        else:
-            raise ValueError(
-                "Choose 'python' or 'native'. Only 'native' accepts a pool."
-            )
+        linker = Linker[SE](pool)
         table = self._table.c
         stmt = select(table.source, table.target).where(
             table.judgement == Judgement.POSITIVE.value, table.deleted_at.is_(None)

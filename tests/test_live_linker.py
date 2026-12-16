@@ -7,7 +7,7 @@ import pytest
 from rigour.ids.wikidata import is_qid
 
 from nomenklatura import Judgement, Linker, Resolver
-from nomenklatura.resolver import Edge, LiveLinker
+from nomenklatura.resolver import Edge, Identifier, LiveLinker
 
 POS = Judgement.POSITIVE
 NEG = Judgement.NEGATIVE
@@ -20,7 +20,7 @@ def test_decision_parity():
     rng = Random(23)
     keys = [f"s-{i}" for i in range(40)] + ["Q42", "Q43", "Q9", "NK-a", "NK-b"]
     for _ in range(5):
-        reference = Linker({})
+        components = {}
         blockers = {}
         edges = []
         seen = set()
@@ -33,17 +33,22 @@ def test_decision_parity():
             decision = rng.choice([POS, NEG, UNSURE, UNKNOWN])
             edges.append((a, b, decision))
             if decision == POS:
-                reference.add(a, b)
+                group = components.get(a, {a}) | components.get(b, {b})
+                for member in group:
+                    components[member] = group
             elif decision != UNKNOWN:
                 blockers[pair] = decision
 
+        def members(key):
+            return sorted(components.get(key, {key}), key=Identifier.get, reverse=True)
+
         def lookup(a, b):
-            left = reference.connected_ids(a)
+            left = members(a)
             if b in left:
                 return POS
             if is_qid(a) and is_qid(b):
                 return NEG
-            for x, y in product(left, reference.connected_ids(b)):
+            for x, y in product(left, members(b)):
                 label = blockers.get(frozenset((x, y)))
                 if label:
                     return label
@@ -51,7 +56,7 @@ def test_decision_parity():
 
         rng.shuffle(edges)
         live = LiveLinker.from_judgements(iter(edges))
-        assert dict(live.mappings()) == dict(reference.mappings())
+        assert dict(live.mappings()) == {k: members(k)[0] for k in components}
         before = len(live.pool)
         for a, b in product(keys + ["missing", "Q100", "Q101"], repeat=2):
             expected = lookup(a, b)
@@ -123,7 +128,7 @@ def test_source_only_and_snapshots(resolver):
     )
     assert live.get_canonical("a") == "a"
     assert live.get_judgement("z", "b") == NEG
-    snapshot = resolver.get_linker(backend="native", pool=live.pool)
+    snapshot = resolver.get_linker(pool=live.pool)
     assert snapshot.get_canonical("a") == "z"
     resolver.remove("z")
     assert live.connected_ids("a") == ("a",)

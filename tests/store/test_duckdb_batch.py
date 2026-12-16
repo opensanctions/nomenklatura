@@ -237,7 +237,7 @@ def test_duckdb_batch_store_mapping_csv_roundtrip(test_dataset: Dataset) -> None
         {"id": eid, "schema": "Person", "properties": {"name": [f"Name {i}"]}}
         for i, eid in enumerate(awkward)
     ]
-    linker: Linker[Entity] = Linker({})
+    linker: Linker[Entity] = Linker()
     canonical = linker.add(awkward[0], awkward[1])
     for eid in awkward[2:]:
         canonical = linker.add(canonical, eid)
@@ -508,7 +508,7 @@ def test_duckdb_batch_store_update_rekeys_references_after_split(
 
 
 def test_duckdb_batch_store_validation(test_dataset: Dataset) -> None:
-    linker: Linker[Entity] = Linker({})
+    linker: Linker[Entity] = Linker()
     conn = duckdb.connect()
     with pytest.raises(ValueError, match="Invalid relation name"):
         DuckDBBatchStore(test_dataset, linker, conn, "nope; DROP TABLE x")
