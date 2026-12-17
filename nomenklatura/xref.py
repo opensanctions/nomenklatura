@@ -1,9 +1,9 @@
 import logging
 from collections.abc import Callable
 from pathlib import Path
-from typing import Any
 
 from followthemoney import DS, SE, Schema
+from rigour.ids.wikidata import is_qid
 
 from nomenklatura.blocker import Index
 from nomenklatura.db import Session
@@ -15,19 +15,6 @@ from nomenklatura.store import Store
 log = logging.getLogger(__name__)
 
 
-def _print_stats(pairs: int, suggested: int, scores: list[float]) -> None:
-    matches = len(scores)
-    log.info(
-        "Xref: %d pairs, %d scored, %d suggested, avg: %.2f, min: %.2f, max: %.2f",
-        pairs,
-        matches,
-        suggested,
-        sum(scores) / max(1, matches),
-        min(scores, default=0.0),
-        max(scores, default=0.0),
-    )
-
-
 def xref(
     resolver: Resolver[SE],
     session: Session,
@@ -36,7 +23,6 @@ def xref(
     limit: int = 5000,
     limit_factor: int = 10,
     patience: int = 500000,
-    scored: bool = True,
     external: bool = True,
     discount_internal: float = 0.7,
     range: Schema | None = None,
@@ -46,9 +32,11 @@ def xref(
     algorithm: type[ScoringAlgorithm] = DedupeAlgorithm,
     heuristic: Callable[[Resolver[SE], SE, SE, float], float | None] | None = None,
     config: ScoringConfig | None = None,
-    blocker_options: dict[str, Any] | None = None,
     user: str | None = None,
 ) -> None:
+    """Score a frozen queue against live entities and resolver decisions."""
+    if limit <= 0 or limit_factor <= 0:
+        return
     log.info(
         "Begin xref: %r, resolver: %s, limit: %d, patience: %d",
         store,
@@ -58,48 +46,50 @@ def xref(
     )
     if config is None:
         config = ScoringConfig.defaults()
+    # Materialize the store and build the frozen blocker from the same graph.
+    resolver.load_into_memory()
+    session.checkpoint()
+    linker = resolver.linker
     view = store.default_view(external=external)
-    index = Index(view, index_dir, options=blocker_options or {})
-    index.build()
+    index = Index(view, index_dir)
     max_pairs = limit * limit_factor
     # Patience is measured over scored pairs, not raw blocker ranks: pairs
     # skipped as already-decided are nearly free to pass over, and in mature
     # scopes hundreds of thousands of them can sit at the top of the ranking.
     last_suggested = 0
 
+    count = suggested = idx = 0
+    total = low = high = 0.0
+
+    def report(pairs: int) -> None:
+        log.info(
+            "Xref: %d pairs, %d scored, %d suggested, avg: %.2f, min: %.2f, max: %.2f",
+            pairs,
+            count,
+            suggested,
+            total / max(1, count),
+            low,
+            high,
+        )
+
     try:
-        scores: list[float] = []
-        suggested = 0
-        idx = 0
-        resolver.load_into_memory()
-        # Release the load transaction before the in-memory scan.
-        session.checkpoint()
-        pairs = index.pairs(max_pairs=max_pairs)
-        for idx, ((left_id_, right_id_), score) in enumerate(pairs):
-            if idx % 1000 == 0 and idx > 0:
-                _print_stats(idx, suggested, scores)
-
-            if idx > max_pairs:
-                log.info("Reached maximum number of pairs to consider.")
-                break
-
-            if (len(scores) - last_suggested) > patience:
+        index._build_xref()
+        for left, right, _ in index.pairs(max_pairs, linker=linker):
+            if index.consumed // 1000 > idx // 1000:
+                report(index.consumed)
+            idx = index.consumed
+            if (count - last_suggested) > patience:
                 log.info(
                     "No suggestions in the last %d scored pairs, stopping.", patience
                 )
                 break
 
-            if suggested % 10000 == 0 and suggested > 0:
-                session.checkpoint()
-
-            left_id = resolver.get_canonical(left_id_.id)
-            right_id = resolver.get_canonical(right_id_.id)
-            if not resolver.check_candidate(left_id, right_id):
-                continue
-
-            left = view.get_entity(left_id)
-            right = view.get_entity(right_id)
-            if left is None or left.id is None or right is None or right.id is None:
+            left_id, right_id = left.id, right.id
+            if (
+                left_id is None
+                or right_id is None
+                or (is_qid(left_id) and is_qid(right_id))
+            ):
                 continue
 
             if not left.schema.can_match(right.schema):
@@ -120,8 +110,7 @@ def xref(
             if left.external and right.external:
                 continue
 
-            if scored:
-                score = algorithm.compare(left, right, config).score
+            score = algorithm.compare(left, right, config).score
 
             if len(left.datasets.intersection(right.datasets)) > 0:
                 score = score * discount_internal
@@ -132,13 +121,16 @@ def xref(
                     continue
                 score = hscore
 
-            scores.append(score)
+            low = min(low, score) if count else score
+            high = max(high, score) if count else score
+            total += score
+            count += 1
 
             if score < min_threshold:
                 continue
 
             # Record this as a successful candidate:
-            last_suggested = len(scores)
+            last_suggested = count
 
             if auto_threshold is not None and score > auto_threshold:
                 log.info("Auto-merge [%.2f]: %s <> %s", score, left, right)
@@ -152,12 +144,14 @@ def xref(
                 store.update(canonical.id)
                 continue
 
-            resolver.suggest(left.id, right.id, score, user=user)
+            resolver.suggest(left_id, right_id, score, user=user)
 
+            suggested += 1
             if suggested >= limit:
                 break
-            suggested += 1
-        _print_stats(idx, suggested, scores)
+            if suggested % 10000 == 0:
+                session.checkpoint()
+        report(index.consumed)
         session.checkpoint()
     except KeyboardInterrupt:
         log.info("User cancelled, xref will end gracefully.")

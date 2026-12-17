@@ -73,7 +73,7 @@ def test_duckdb_batch_store_donations(
 ) -> None:
     conn = duckdb.connect()
     _load_statements(conn, test_dataset, donations_json)
-    store = DuckDBBatchStore(test_dataset, resolver, conn, "statements")
+    store = DuckDBBatchStore(test_dataset, resolver.linker, conn, "statements")
     view = store.default_view()
 
     proxies = list(view.entities())
@@ -117,7 +117,7 @@ def test_duckdb_batch_store_update(
 ) -> None:
     conn = duckdb.connect()
     _load_statements(conn, test_dataset, [PERSON, PERSON_EXT])
-    store = DuckDBBatchStore(test_dataset, resolver, conn, "statements")
+    store = DuckDBBatchStore(test_dataset, resolver.linker, conn, "statements")
     view = store.default_view()
     assert len(list(view.entities())) == 2
 
@@ -157,7 +157,7 @@ def test_duckdb_batch_store_include_schemata(
             {"id": "acme-2", "schema": "Company", "properties": {"name": ["ACME Inc"]}},
         ],
     )
-    store = DuckDBBatchStore(test_dataset, resolver, conn, "statements")
+    store = DuckDBBatchStore(test_dataset, resolver.linker, conn, "statements")
     view = store.default_view()
     merged_id = resolver.decide(
         "acme", "acme-2", judgement=Judgement.POSITIVE, user="test"
@@ -178,7 +178,7 @@ def test_duckdb_batch_store_multi_view_update(
 ) -> None:
     conn = duckdb.connect()
     _load_statements(conn, test_dataset, [PERSON, PERSON_EXT])
-    store = DuckDBBatchStore(test_dataset, resolver, conn, "statements")
+    store = DuckDBBatchStore(test_dataset, resolver.linker, conn, "statements")
     first = store.default_view()
     second = store.default_view()
 
@@ -199,7 +199,7 @@ def test_duckdb_batch_store_external(
     conn = duckdb.connect()
     _load_statements(conn, test_dataset, [PERSON])
     _load_statements(conn, test_dataset, [PERSON_EXT], external=True)
-    store = DuckDBBatchStore(test_dataset, resolver, conn, "statements")
+    store = DuckDBBatchStore(test_dataset, resolver.linker, conn, "statements")
 
     internal = store.view(test_dataset, external=False)
     assert {e.id for e in internal.entities()} == {"john-doe"}
@@ -214,7 +214,7 @@ def test_duckdb_batch_store_close(
 ) -> None:
     conn = duckdb.connect()
     _load_statements(conn, test_dataset, [PERSON])
-    store = DuckDBBatchStore(test_dataset, resolver, conn, "statements")
+    store = DuckDBBatchStore(test_dataset, resolver.linker, conn, "statements")
     store.default_view()
 
     def nk_tables() -> set[str]:
@@ -237,7 +237,7 @@ def test_duckdb_batch_store_mapping_csv_roundtrip(test_dataset: Dataset) -> None
         {"id": eid, "schema": "Person", "properties": {"name": [f"Name {i}"]}}
         for i, eid in enumerate(awkward)
     ]
-    linker: Linker[Entity] = Linker({})
+    linker: Linker[Entity] = Linker()
     canonical = linker.add(awkward[0], awkward[1])
     for eid in awkward[2:]:
         canonical = linker.add(canonical, eid)
@@ -279,7 +279,7 @@ def test_duckdb_batch_store_prefetch_parity(
 ) -> None:
     conn = duckdb.connect()
     _load_statements(conn, test_dataset, donations_json)
-    store = DuckDBBatchStore(test_dataset, resolver, conn, "statements")
+    store = DuckDBBatchStore(test_dataset, resolver.linker, conn, "statements")
     lazy_view = store.default_view()
     pre_view = store.default_view()
     lazy = {e.id: e for e in lazy_view.entities()}
@@ -312,7 +312,7 @@ def test_duckdb_batch_store_prefetch_queries(
 ) -> None:
     conn = duckdb.connect()
     _load_statements(conn, test_dataset, donations_json)
-    store = DuckDBBatchStore(test_dataset, resolver, conn, "statements")
+    store = DuckDBBatchStore(test_dataset, resolver.linker, conn, "statements")
     view = store.default_view()
     counting = _CountingConn(conn)
     store.conn = counting  # type: ignore[assignment]
@@ -343,7 +343,7 @@ def test_duckdb_batch_store_prefetch_hub_guard(
     monkeypatch.setattr("nomenklatura.store.duckdb_batch.INVERTED_CAP", 0)
     conn = duckdb.connect()
     _load_statements(conn, test_dataset, donations_json)
-    store = DuckDBBatchStore(test_dataset, resolver, conn, "statements")
+    store = DuckDBBatchStore(test_dataset, resolver.linker, conn, "statements")
     lazy_view = store.default_view()
     pre_view = store.default_view()
 
@@ -373,12 +373,12 @@ def test_duckdb_batch_store_inverted_streams_hub_owners(
     # every owner in memory at once.
     conn = duckdb.connect()
     _load_statements(conn, test_dataset, donations_json)
-    store = DuckDBBatchStore(test_dataset, resolver, conn, "statements")
+    store = DuckDBBatchStore(test_dataset, resolver.linker, conn, "statements")
     reference = store.default_view()
 
     # Build up expected linked ID pairs
     expected: dict[str, list[tuple[str, str, int]]] = {}
-    for entity in reference.entities(): # no prefetch
+    for entity in reference.entities():  # no prefetch
         assert entity.id is not None
         expected_owners = conn.execute(
             f"SELECT DISTINCT canonical_id FROM {reference.stmt_table} "
@@ -400,6 +400,7 @@ def test_duckdb_batch_store_inverted_streams_hub_owners(
     # Make sure we're streaming rather than fetching all at once
     def no_bulk_lookup(*args: Any, **kwargs: Any) -> Any:
         raise AssertionError("uncached owners must be streamed")
+
     monkeypatch.setattr(view, "get_entities", no_bulk_lookup)
 
     streamed = 0
@@ -421,7 +422,7 @@ def test_duckdb_batch_store_prefetch_update_invalidates(
 ) -> None:
     conn = duckdb.connect()
     _load_statements(conn, test_dataset, [PERSON, PERSON_EXT])
-    store = DuckDBBatchStore(test_dataset, resolver, conn, "statements")
+    store = DuckDBBatchStore(test_dataset, resolver.linker, conn, "statements")
     view = store.default_view()
 
     scan = view.entities(prefetch_nested=True)
@@ -449,7 +450,7 @@ def test_duckdb_batch_store_update_rekeys_references(
     }
     conn = duckdb.connect()
     _load_statements(conn, test_dataset, [PERSON, PERSON_EXT, company])
-    store = DuckDBBatchStore(test_dataset, resolver, conn, "statements")
+    store = DuckDBBatchStore(test_dataset, resolver.linker, conn, "statements")
     view = store.default_view()
     assert [e.id for _, e in view.get_inverted("john-doe-2")] == ["acme"]
     assert list(view.get_inverted("john-doe")) == []
@@ -485,7 +486,7 @@ def test_duckdb_batch_store_update_rekeys_references_after_split(
     }
     conn = duckdb.connect()
     _load_statements(conn, test_dataset, [PERSON, PERSON_EXT, company])
-    store = DuckDBBatchStore(test_dataset, resolver, conn, "statements")
+    store = DuckDBBatchStore(test_dataset, resolver.linker, conn, "statements")
     view = store.default_view()
     merged_id = resolver.decide(
         "john-doe", "john-doe-2", judgement=Judgement.POSITIVE, user="test"
@@ -507,7 +508,7 @@ def test_duckdb_batch_store_update_rekeys_references_after_split(
 
 
 def test_duckdb_batch_store_validation(test_dataset: Dataset) -> None:
-    linker: Linker[Entity] = Linker({})
+    linker: Linker[Entity] = Linker()
     conn = duckdb.connect()
     with pytest.raises(ValueError, match="Invalid relation name"):
         DuckDBBatchStore(test_dataset, linker, conn, "nope; DROP TABLE x")

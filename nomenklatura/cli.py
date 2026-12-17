@@ -83,7 +83,6 @@ def cli() -> None:
 @click.option("-a", "--auto-threshold", type=click.FLOAT, default=None)
 @click.option("-l", "--limit", type=click.INT, default=5000)
 @click.option("--algorithm", default=DedupeAlgorithm.NAME)
-@click.option("--scored/--unscored", is_flag=True, type=click.BOOL, default=True)
 @click.option(
     "-f",
     "--focus",
@@ -105,7 +104,6 @@ def xref_file(
     auto_threshold: float | None = None,
     algorithm: str = DedupeAlgorithm.NAME,
     limit: int = 5000,
-    scored: bool = True,
     clear: bool = False,
     focus: tuple[str, ...] = (),
     discount_internal: float = 1.0,
@@ -131,7 +129,6 @@ def xref_file(
             index_dir,
             auto_threshold=auto_threshold,
             algorithm=algorithm_type,
-            scored=scored,
             limit=limit,
             focus_datasets=set(focus),
             discount_internal=discount_internal,

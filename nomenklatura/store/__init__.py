@@ -32,7 +32,7 @@ def load_entity_file_store(
     """Create a simple in-memory store by reading FtM entities from a file path."""
     name = slugify(path.stem, sep="_") or Dataset.UNDEFINED
     dataset = Dataset.make({"name": name, "title": path.name})
-    store = MemoryStore(dataset, resolver)
+    store = MemoryStore(dataset, resolver.linker)
     with store.writer() as writer, open(path, "rb") as fh:
         while line := fh.readline():
             data = orjson.loads(line)

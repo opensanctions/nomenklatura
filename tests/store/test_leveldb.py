@@ -26,7 +26,7 @@ def test_leveldb_store_basics(
     test_dataset: Dataset, resolver: Resolver[StatementEntity]
 ):
     path = Path(tempfile.mkdtemp()) / "leveldb"
-    store = LevelDBStore(test_dataset, resolver, path)
+    store = LevelDBStore(test_dataset, resolver.linker, path)
     entity = StatementEntity.from_data(test_dataset, PERSON)
     entity_ext = StatementEntity.from_data(test_dataset, PERSON_EXT)
     assert len(list(store.view(test_dataset).entities())) == 0
@@ -52,7 +52,7 @@ def test_leveldb_graph_query(
     donations_path: Path, test_dataset: Dataset, resolver: Resolver[StatementEntity]
 ):
     path = Path(tempfile.mkdtemp()) / "xxx"
-    store = LevelDBStore(test_dataset, resolver, path)
+    store = LevelDBStore(test_dataset, resolver.linker, path)
     assert len(list(store.view(test_dataset).entities())) == 0
     with store.writer() as writer, open(donations_path, "rb") as fh:
         while line := fh.readline():

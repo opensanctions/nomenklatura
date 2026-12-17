@@ -21,7 +21,7 @@ PERSON_EXT = {
 
 
 def test_basic_store(test_dataset: Dataset, resolver: Resolver[Entity]):
-    store = MemoryStore(test_dataset, resolver)
+    store = MemoryStore(test_dataset, resolver.linker)
     entity = Entity.from_data(test_dataset, PERSON)
     entity_ext = Entity.from_data(test_dataset, PERSON_EXT)
     assert len(store.stmts) == 0

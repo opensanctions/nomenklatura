@@ -5,10 +5,27 @@ ERUN_PAIRS?=data/pairs-erun.json
 test:
 	pytest --cov-report html --cov-report term --cov=nomenklatura tests/
 
+.PHONY: develop develop-debug rust-test rust-fmt rust-fmt-check
+
+develop:
+	maturin develop --manifest-path rust/Cargo.toml --release
+
+develop-debug:
+	maturin develop --manifest-path rust/Cargo.toml
+
+rust-test:
+	cargo test --locked --manifest-path rust/Cargo.toml
+
+rust-fmt:
+	cargo fmt --manifest-path rust/Cargo.toml
+
+rust-fmt-check:
+	cargo fmt --manifest-path rust/Cargo.toml --check
+
 typecheck:
 	mypy --strict nomenklatura/
 
-check: test typecheck
+check: rust-fmt-check rust-test test typecheck
 
 docs:
 	mkdocs build -c -d site

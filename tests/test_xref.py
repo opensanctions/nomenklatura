@@ -106,9 +106,12 @@ def test_xref_skips_external_pairs(
     """Two entities that are made up entirely of external statements must not be
     suggested against each other, but each must still be compared to real data."""
     dataset = Dataset.make({"name": "external_pairs"})
-    store = MemoryStore(dataset, resolver)
+    store = MemoryStore(dataset, resolver.linker)
     with store.writer() as writer:
         entities = (("ext-1", True), ("ext-2", True), ("int-1", False))
+        background = StatementEntity(dataset, {"id": "other", "schema": "Company"})
+        background.add("name", "Independent")
+        writer.add_entity(background)
         for entity_id, external in entities:
             entity = StatementEntity(dataset, {"id": entity_id, "schema": "Company"})
             entity.add("name", "Zeta Petrochemical Holding", external=external)
@@ -121,3 +124,132 @@ def test_xref_skips_external_pairs(
     assert frozenset(("ext-1", "ext-2")) not in pairs
     assert frozenset(("int-1", "ext-1")) in pairs
     assert frozenset(("int-1", "ext-2")) in pairs
+
+
+def test_xref_live_decisions(tmp_path, db_session, resolver, monkeypatch):
+    """A fixed queue must see new transitive exclusions immediately after a merge."""
+    from nomenklatura._core import PairQueue
+    from nomenklatura.blocker import Index
+
+    dataset = Dataset.make({"name": "live"})
+    store = MemoryStore(dataset, resolver.linker)
+    with store.writer() as writer:
+        for key in ("a", "b", "c", "d"):
+            entity = StatementEntity(dataset, {"id": key, "schema": "Company"})
+            entity.add("name", key)
+            writer.add_entity(entity)
+
+    # A second resolver records a decision after this store was constructed.
+    other = Resolver(db_session)
+    other.decide("a", "c", Judgement.NEGATIVE)
+    db_session.checkpoint()
+    assert resolver.check_candidate("a", "c")
+
+    class FrozenIndex(Index):
+        def __init__(self, view, *args, **kwargs):
+            super().__init__(view, *args, **kwargs)
+            assert view.store.linker is resolver.linker
+            assert not resolver.linker.check_candidate("a", "c")
+
+        def build(self):
+            pass
+
+        def _queue(self, max_pairs):
+            return PairQueue([("a", "b", 1.0), ("b", "c", 1.0), ("b", "d", 1.0)])
+
+    monkeypatch.setattr("nomenklatura.xref.Index", FrozenIndex)
+    xref(
+        resolver,
+        db_session,
+        store,
+        tmp_path,
+        heuristic=lambda *args: 1.0,
+        auto_threshold=0.5,
+    )
+    assert resolver.get_judgement("b", "c") == Judgement.NEGATIVE
+    assert resolver.get_judgement("a", "d") == Judgement.POSITIVE
+    assert resolver.get_canonical("a") == resolver.get_canonical("b")
+
+
+def test_native_xref_live_queue(tmp_path, db_session, resolver):
+    from followthemoney import Statement
+
+    from nomenklatura.store.redb import RedbStore, build
+
+    dataset = Dataset.make({"name": "live"})
+    path = tmp_path / "source.redb"
+    build(
+        path,
+        [
+            Statement(
+                key,
+                "name",
+                "Company",
+                "Acme Wireless" if key != "d" else "Totally Different",
+                "live",
+            )
+            for key in "abcd"
+        ],
+    )
+    store = RedbStore(dataset, resolver.linker, path)
+    seen = []
+
+    def accept(resolver, left, right, score):
+        seen.append(
+            {
+                s.entity_id
+                for e in (left, right)
+                for s in e.statements
+                if s.prop == "name"
+            }
+        )
+        return 1.0
+
+    work = tmp_path / "work"
+    try:
+        xref(
+            resolver,
+            db_session,
+            store,
+            work,
+            heuristic=accept,
+            auto_threshold=0.9,
+        )
+        assert seen == [{"a", "b"}, {"a", "b", "c"}]
+        assert resolver.get_judgement("a", "c") == Judgement.POSITIVE
+        assert list(work.iterdir()) == []
+    finally:
+        store.close()
+
+
+def test_native_xref_limit_and_skips(index_path, db_session, resolver):
+    dataset = Dataset.make({"name": "test"})
+    store = MemoryStore(dataset, resolver.linker)
+    with store.writer() as writer:
+        for key in "abcd":
+            e = StatementEntity(dataset, {"id": key, "schema": "Company"})
+            e.add("name", "Acme Wireless" if key != "d" else "Totally Different")
+            writer.add_entity(e)
+    resolver.decide("a", "b", Judgement.NEGATIVE)
+    for _ in range(2):
+        xref(
+            resolver,
+            db_session,
+            store,
+            index_path,
+            limit=1,
+            min_threshold=0.0,
+        )
+        pairs = [{a, b} for a, b, _ in resolver.get_candidates()]
+        assert pairs == [{"a", "c"}]
+
+
+def test_xref_cli(tmp_path):
+    from click.testing import CliRunner
+
+    from nomenklatura.cli import cli
+
+    result = CliRunner().invoke(cli, ["xref", "--help"])
+    assert result.exit_code == 0
+    for option in ("--ranking", "--blocker", "--unscored"):
+        assert option not in result.output

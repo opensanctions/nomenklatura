@@ -1,5 +1,5 @@
 import logging
-from collections.abc import Generator, Iterable, Mapping
+from collections.abc import Callable, Generator, Iterable, Mapping
 from contextlib import contextmanager
 from functools import cache
 from typing import Any, cast
@@ -108,6 +108,24 @@ class Session:
     def __init__(self, engine: Engine) -> None:
         self.engine = engine
         self._conn: Connection | None = None
+        self._rollback_hooks: set[Callable[[], None]] = set()
+
+    def on_rollback(
+        self, callback: Callable[[], None], *, observed: bool = False
+    ) -> None:
+        """Invalidate derived state if this transaction is discarded.
+
+        A reader can see changes made by another writer on the same session.
+        Only subscribe observers if there are already pending invalidations,
+        so closing a read-only session leaves its indexes intact.
+        """
+        if not observed or self._rollback_hooks:
+            self._rollback_hooks.add(callback)
+
+    def _notify_rollback(self) -> None:
+        hooks, self._rollback_hooks = self._rollback_hooks, set()
+        for callback in hooks:
+            callback()
 
     @property
     def connection(self) -> Connection:
@@ -144,11 +162,13 @@ class Session:
         """Commit the current transaction without releasing the connection."""
         if self._conn is not None:
             self._conn.commit()
+            self._rollback_hooks.clear()
 
     def commit(self) -> None:
         """Commit and return the connection to the pool."""
         if self._conn is not None:
             self._conn.commit()
+            self._rollback_hooks.clear()
             self._conn.close()
             self._conn = None
 
@@ -156,12 +176,14 @@ class Session:
         """Roll back the current transaction, leaving the connection open for retry."""
         if self._conn is not None:
             self._conn.rollback()
+            self._notify_rollback()
 
     def close(self) -> None:
         """Dispose the connection, rolling back any transaction still open."""
         if self._conn is not None:
             self._conn.close()
             self._conn = None
+            self._notify_rollback()
 
     def __enter__(self) -> "Session":
         return self

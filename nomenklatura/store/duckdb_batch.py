@@ -301,6 +301,11 @@ class DuckDBBatchView(View[DS, SE]):
             if entity is not None:
                 yield entity
 
+    def get_entities_aligned(self, ids: list[str]) -> list[SE | None]:
+        keys = [self.store.linker.get_canonical(key) for key in ids]
+        found = {entity.id: entity for entity in self.get_entities(keys)}
+        return [found.get(key) for key in keys]
+
     def get_inverted(self, id: str) -> Generator[tuple[Property, SE], None, None]:
         owners: Iterable[str] | None = self._inverted.get(id)
         entities = (

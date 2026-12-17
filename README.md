@@ -64,7 +64,35 @@ Later on, the following might be added:
 
 ### Resolver graph
 
-The key implementation detail of nomenklatura is the `Resolver`, a graph structure that manages user decisions regarding entity identity. Edges are `Judgements` of whether two entity IDs are the same, not the same, or undecided. The resolver implements an algorithm for computing connected components, which can the be used to find the best available ID for a cluster of entities. It can also be used to evaluate transitive judgements, e.g. if A <> B, and B = C, then we don't need to ask if A = C.
+The Python `Resolver` writes judgements, history and suggestions to SQL.
+Its `linker` property exposes a live Rust index of positive clusters and
+negative or unsure decisions. Pass this handle wherever a store expects a
+`Linker`. Keep the resolver for writes.
+
+```python
+from nomenklatura import Resolver
+from nomenklatura.db import make_session
+
+with make_session() as session:
+    resolver = Resolver(session, create=True)
+    resolver.load_into_memory()
+    linker = resolver.linker
+    canonical = linker.get_canonical("a")
+    eligible = linker.check_candidate("a", "b")
+```
+
+A successful decision updates the same handle immediately. After a rollback
+of pending decisions the next read reloads the graph. Use
+`resolver.load_into_memory()` to pick up commits from other sessions.
+Materialized store views still need their own updates after a merge.
+
+All linkers use the Rust cluster index. Use `Linker()` for an empty
+snapshot and `resolver.get_linker()` for an independent snapshot of
+positive decisions. To share identifiers without sharing cluster state,
+pass `pool=resolver.linker.pool`. Call `linker.add(left, right)` to load
+pairs into a standalone linker. The constructor no longer accepts a
+mapping and `get_linker()` no longer takes a backend argument. See the
+[native linker measurements](plans/native-resolver.md).
 
 ## Reading
 
@@ -81,6 +109,66 @@ This codebase is licensed under the terms of an MIT license (see [LICENSE](/LICE
 We're keen for any contributions, bug fixes and feature suggestions, please use the GitHub issue tracker for this repository.
 
 Nomenklatura is currently developed thanks to a Prototypefund grant for [OpenSanctions](https://opensanctions.org). Previous iterations of the package were developed with support from [Knight-Mozilla OpenNews](http://opennews.org) and the [Open Knowledge Foundation Labs](http://okfnlabs.org).
+
+### Developing the Rust extension
+
+Source builds need Python 3.11+ and Rust 1.90+ with Cargo. In an activated
+virtual environment, install the package and its development dependencies.
+
+```bash
+python -m pip install -e '.[dev]'
+make develop-debug
+make check
+```
+
+Maturin builds `nomenklatura._core` from `rust/`. Rebuild after changing Rust
+code. Use `make rust-test` for standalone Rust tests and `make rust-fmt` to
+format the sources. Use `make develop` for optimized builds before timing.
+
+### Entity blocking
+
+```bash
+nk xref entities.ftm.json --limit 5000
+```
+
+Xref and local enrichment use the same Rust/redb index. It indexes a
+snapshot of an FtM view, probes rare terms first and discounts repeated
+evidence within a field. Retrieval scores can exceed one. The ER matcher
+scores suggestions and drives automatic merges.
+
+Xref keeps a bounded queue of up to `limit * limit_factor` pairs. It releases
+the index before scoring, checks each pair against live resolver decisions
+and stops after `limit` suggestions. For internal deduplication,
+`index.pairs(max_pairs)` now yields `(left_entity, right_entity, retrieval_score)`.
+The iterator reads each pair against the current graph so merges between
+yields are visible. The raw queue budget includes pairs skipped because
+of existing judgements.
+
+With a redb store, xref builds the index from
+[projected property values](plans/native-tokenization.md). Python uses
+Rigour to normalize literal names and emits name parts, exact identifiers
+and full dates. Other stores and enrichment use the full FtM tokenizer.
+Enrichment applies the same rules to targets and subjects.
+
+```python
+from contextlib import closing
+from pathlib import Path
+from nomenklatura.blocker import Index
+
+with closing(Index(target_view, Path("work"))) as index:
+    index.build()
+    for subject_id, matches in index.match_entities(subjects):
+        for target_id, retrieval_score in matches:
+            print(subject_id, target_id, retrieval_score)
+```
+
+Each matchable subject with an ID gets a group, including those with no
+matches. Fetch direct IDs and confirmed aliases separately. Closing the
+index removes its temporary files.
+
+The previous DuckDB blocker options, backend and ranking selectors and
+unscored xref mode have been removed. See the [enrichment benchmark](plans/enrichment-performance.md)
+for resource measurements and limitations.
 
 ### Releasing
 
