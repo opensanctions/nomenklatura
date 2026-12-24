@@ -89,7 +89,9 @@ def xref(
                 )
                 break
 
-            if suggested % 10000 == 0 and suggested > 0:
+            # Commit on candidate pairs, not suggestions: those can be hours
+            # apart, and auto-merges are not counted as suggestions at all.
+            if idx % 100 == 0 and idx > 0:
                 session.checkpoint()
 
             left_id = resolver.get_canonical(left_id_.id)
