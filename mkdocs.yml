@@ -65,6 +65,11 @@ nav:
       - Enrichers: reference/enrich.md
       - Wikidata: reference/wikidata.md
 
+  - Design:
+      - Resolver: design/resolver.md
+      - Store: design/store.md
+      - Blocker: design/blocker.md
+
   - Toolchain:
       - followthemoney: https://followthemoney.tech/
       - rigour: https://rigour.followthemoney.tech/
