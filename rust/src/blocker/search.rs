@@ -1,6 +1,6 @@
 //! Rare-first candidate retrieval and bounded selection of unordered pairs.
-use super::index::{DOCS, Doc, FORWARD, IN_RANGE, POSTINGS, QID, idf, unpack, vector};
-use super::ranking::{Weight, category, score};
+use super::index::{DOCS, Doc, FORWARD, IN_RANGE, POSTINGS, QID, unpack, vector};
+use super::ranking::{Weight, queue_score, score};
 use super::{BlockerIndex, Entity, Matches};
 use crate::linker::{Decision, Judgements};
 use crate::store::Selection;
@@ -24,6 +24,12 @@ impl Tables {
         let row = self.docs.get(doc)?;
         let row = row.ok_or_else(|| invalid("missing entity"))?;
         Ok(row.value().0.to_owned())
+    }
+
+    fn own(&self, doc: u32) -> Result<f64> {
+        let row = self.docs.get(doc)?;
+        let row = row.ok_or_else(|| invalid("missing entity"))?;
+        Ok(row.value().4)
     }
 }
 
@@ -70,8 +76,10 @@ impl BlockerIndex {
     /// A pair that could not be suggested never takes a place, neither in
     /// an entity's shortlist nor in the result: a pair outside the range
     /// given at creation, a pair the linker has already merged or judged
-    /// and, with `skip_qids`, a pair of two Wikidata items. Reciprocal hits
-    /// have the same score, since the intersection and both masses are
+    /// and, with `skip_qids`, a pair of two Wikidata items. Shortlists are
+    /// chosen by the same score as for a search, but the pairs are ordered
+    /// by `queue_score`, which is what they are returned with. Reciprocal
+    /// hits have the same score, since the intersection and both masses are
     /// summed in term order.
     pub fn top_pairs(
         &mut self,
@@ -98,7 +106,7 @@ impl BlockerIndex {
         for doc in 0..u32::try_from(self.entities)? {
             let row = tables.docs.get(doc)?;
             let row = row.ok_or_else(|| invalid("missing entity"))?;
-            let (id, schema, flags, _) = row.value();
+            let (id, schema, flags, _, own) = row.value();
             terms.clear();
             // An entity without terms has no vector.
             if let Some(raw) = tables.forward.get(doc)? {
@@ -115,6 +123,7 @@ impl BlockerIndex {
             };
             let found = self.neighbours(&tables, &mut work, id, schema, &terms, admit)?;
             for (score, other) in found {
+                let score = queue_score(score, (own, tables.own(other)?));
                 if score >= floor {
                     best.push((score, (doc.min(other), doc.max(other))));
                 }
@@ -180,12 +189,7 @@ impl BlockerIndex {
     }
 
     fn weigh(&self, term: u64, df: u32) -> (u64, Weight) {
-        let weight = Weight {
-            category: category(term),
-            df,
-            idf: idf(self.entities, df),
-        };
-        (term, weight)
+        (term, Weight::new(self.entities, term, df))
     }
 
     fn count(&mut self, work: Work) {
@@ -231,7 +235,7 @@ impl BlockerIndex {
         for doc in candidates {
             let row = tables.docs.get(doc)?;
             let row = row.ok_or_else(|| invalid("missing entity"))?;
-            let (target, other, flags, norm) = row.value();
+            let (target, other, flags, norm, _) = row.value();
             if target == id
                 || !self.compatible.contains(&(schema, other))
                 || norm == 0.0

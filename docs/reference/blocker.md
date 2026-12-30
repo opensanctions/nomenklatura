@@ -35,6 +35,17 @@ The redb index used by xref and local enrichment has its own setting:
 
 Each entity's shortlist is found by reading the posting lists of its rarest terms first, until a budget of postings is used: a term whose list no longer fits in what is left ends the search. The budget is 150 unless the `posting_budget` option of the index says otherwise (`xref` takes it in `blocker_options`). It is the main lever on runtime; a larger budget reaches candidates that only share more common terms. A term is rarer the fewer entities carry it; for an entity that is not itself in the index, as in enrichment, that count is the length of the term's list. The entities found are scored on all the terms they share with the query, and the best 50 of compatible schema are kept. Cross-referencing combines the shortlists of all entities into one queue of the best pairs.
 
+## Queue order
+
+The shortlist score is a sum over shared terms, so it grows with the number of terms a record has: two organisations whose long names are given in several scripts share more than two persons with the same name and birth date ever can. Ordered by that score, the queue would mostly hold term-rich records that resemble each other, ahead of short records that agree completely.
+
+The queue is therefore ordered by a score between 0 and 1 that asks how much of what the two entities could share they do share:
+
+- the shortlist score of the pair is divided by the geometric mean of the scores each entity would have against a copy of itself;
+- the result is multiplied by `s / (s + 10)`, where `s` is the shortlist score, so that full agreement on very little — two records that consist of one common word — stays behind agreement on more.
+
+This is the score returned with each pair. It only orders the queue: which candidates make an entity's shortlist is decided by the shortlist score, and enrichment results carry the shortlist score.
+
 For that queue, a pair that could not become a suggestion is dropped before it is scored, so it takes no place in a shortlist or in the queue:
 
 - pairs the linker has already merged or judged, as of the moment the queue is chosen;

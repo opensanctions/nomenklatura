@@ -39,7 +39,7 @@ def test_native_retrieval(tmp_path: Path):
         idx.finalize()
         assert idx.ids(0, 2) == [r[0] for r in order[:2]]
         score = pytest.approx(log(2) * (1 / 3) ** 0.125)
-        assert list(queue(idx, 1)) == [("z", "a", score)]
+        assert [pair[:2] for pair in queue(idx, 1)] == [("z", "a")]
         assert idx.search_batch(rows[:3]) == [[("a", score)], [("z", score)], []]
         assert idx.search_batch(
             [("x", "Person", []), ("q", "Company", [("code", "rare")])]
@@ -165,10 +165,11 @@ def test_top_pairs_bounded_union(tmp_path: Path):
         try:
             index.add_batch(order)
             index.finalize()
-            score = pytest.approx(log(4 / 3))
-            expected = [("b", "a", score), ("c", "a", score), ("c", "b", score)]
+            expected = [("b", "a"), ("c", "a"), ("c", "b")]
             for k in (0, 1, 2, 3, 10):
-                assert list(queue(index, k)) == expected[:k]
+                found = list(queue(index, k))
+                assert [pair[:2] for pair in found] == expected[:k]
+                assert len({score for _, _, score in found}) <= 1
         finally:
             index.close()
 
@@ -193,7 +194,7 @@ def test_ranking_arithmetic(tmp_path):
     cosine = shared / sqrt(shared * (shared + log(5)))
     saturated = 2 * rare + mid / 2 + common / 3
     expected = saturated * cosine**0.25
-    for i, order in enumerate((rows, rows[::-1])):
+    for i, order in enumerate((rows, rows[::-1], rows[2:] + rows[:2])):
         path = tmp_path / f"order-{i}.redb"
         with closing(create(path, "Person")) as idx:
             for row in order:
@@ -201,13 +202,14 @@ def test_ranking_arithmetic(tmp_path):
             idx.finalize()
             before = list(queue(idx, 20))
             assert len(before) == 6
-            assert before[0] == ("b", "a", pytest.approx(expected))
+            assert before[0][:2] == ("b", "a")
+            assert all(0 < score <= 1 for _, _, score in before)
             if i == 0:
                 reference = before
             else:
                 assert before == reference
             left, right, empty = idx.search_batch([rows[0], rows[1], rows[4]])
-            assert dict(left)["b"] == dict(right)["a"] == before[0][2]
+            assert dict(left)["b"] == dict(right)["a"] == pytest.approx(expected)
             assert empty == []
         with pytest.raises(ValueError, match="closed"):
             idx.stats()
@@ -230,3 +232,33 @@ def test_rank_before_truncation(tmp_path):
         assert next(queue(idx, 1))[:2] == ("d", "c")
     finally:
         idx.close()
+
+
+@pytest.mark.parametrize(
+    ("short", "shared", "apart"),
+    [
+        ([("code", "kkk"), ("date", "1970-01-01")], 3, 12),
+        ([("code", "kkk"), ("code", "mmm")], 2, 6),
+        ([("code", "kkk")], 3, 20),
+    ],
+    ids=["code and date", "two codes", "one code"],
+)
+def test_full_agreement_of_short_records_outranks_term_rich_lookalikes(
+    tmp_path, short, shared, apart
+):
+    common = [("code", f"both{i}") for i in range(shared)]
+    common += [("address", f"word{i}") for i in range(shared)]
+    rows = [("short1", "Person", short), ("short2", "Person", short)]
+    for key in ("long1", "long2"):
+        own = [("code", f"{key}x{i}") for i in range(apart)]
+        rows.append((key, "Person", common + own))
+    rows.extend((f"bg{i}", "Person", [("code", f"bg{i}")]) for i in range(20))
+    with closing(create(tmp_path / "lookalikes.redb", "Person")) as index:
+        index.add_batch(rows)
+        index.finalize()
+        brief, rich = index.search_batch([rows[0], rows[2]])
+        assert dict(rich)["long2"] > dict(brief)["short2"]
+        assert [pair[:2] for pair in queue(index, 2)] == [
+            ("short2", "short1"),
+            ("long2", "long1"),
+        ]

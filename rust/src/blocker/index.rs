@@ -1,5 +1,6 @@
 //! Build the frozen posting lists and forward vectors by external sort, so
 //! that memory stays within a fixed buffer whatever the size of the scope.
+use super::ranking::{Weight, evidence};
 use super::runs::Sorter;
 use super::terms::terms;
 use super::{Entity, Fields, Key};
@@ -11,8 +12,9 @@ use std::path::{Path, PathBuf};
 type Counters = HashMap<&'static str, u64>;
 
 pub(super) const IDS: TableDefinition<&str, u32> = TableDefinition::new("ids");
-/// Entity ID, schema, flags and the summed idf of the document's terms.
-pub(super) type Doc = (&'static str, u32, u8, f64);
+/// Entity ID, schema, flags, the summed idf of the document's terms and the
+/// evidence the document would share with a copy of itself.
+pub(super) type Doc = (&'static str, u32, u8, f64, f64);
 pub(super) const DOCS: TableDefinition<u32, Doc> = TableDefinition::new("docs");
 /// The entity ID is a Wikidata item.
 pub(super) const QID: u8 = 1;
@@ -176,7 +178,7 @@ impl BlockerIndex {
                 if self.range.as_ref().is_none_or(|range| range.contains(&sid)) {
                     flags |= IN_RANGE;
                 }
-                docs.insert(doc, (id.as_str(), sid, flags, 0.0))?;
+                docs.insert(doc, (id.as_str(), sid, flags, 0.0, 0.0))?;
                 postings.extend(self.terms(schema, values).into_iter().map(|t| (t, doc)));
             }
         }
@@ -227,23 +229,28 @@ impl BlockerIndex {
             let mut forward = tx.open_table(FORWARD)?;
             let mut bytes = Vec::new();
             let mut mass = 0.0;
+            let mut weights = Vec::new();
             let mut merged = by_doc.merge()?.peekable();
             while let Some(entry) = merged.next() {
                 let (doc, term, df) = entry?;
                 bytes.extend(term.to_le_bytes());
                 bytes.extend(df.to_le_bytes());
-                mass += idf(n, df);
+                let weight = Weight::new(n, term, df);
+                mass += weight.idf;
+                weights.push(weight);
                 if matches!(merged.peek(), Some(Ok((next, _, _))) if *next == doc) {
                     continue;
                 }
                 forward.insert(doc, bytes.as_slice())?;
                 let (id, sid, flags) = {
                     let row = docs.get(doc)?.ok_or_else(|| invalid("missing entity"))?;
-                    let (id, sid, flags, _) = row.value();
+                    let (id, sid, flags, ..) = row.value();
                     (id.to_owned(), sid, flags)
                 };
-                docs.insert(doc, (id.as_str(), sid, flags, mass))?;
+                let own = evidence(&mut weights);
+                docs.insert(doc, (id.as_str(), sid, flags, mass, own))?;
                 bytes.clear();
+                weights.clear();
                 mass = 0.0;
             }
         }
@@ -299,7 +306,7 @@ mod tests {
 
     type Tables = (
         Vec<(String, u32)>,
-        Vec<(u32, String, u32, u8, u64)>,
+        Vec<(u32, String, u32, u8, u64, u64)>,
         Vec<(u32, Vec<u8>)>,
         Vec<(u64, Vec<u8>)>,
     );
@@ -314,8 +321,9 @@ mod tests {
         let mut docs = Vec::new();
         for row in tx.open_table(DOCS)?.iter()? {
             let (doc, value) = row?;
-            let (id, schema, flags, mass) = value.value();
-            docs.push((doc.value(), id.to_owned(), schema, flags, mass.to_bits()));
+            let (id, schema, flags, mass, own) = value.value();
+            let (mass, own) = (mass.to_bits(), own.to_bits());
+            docs.push((doc.value(), id.to_owned(), schema, flags, mass, own));
         }
         let mut forward = Vec::new();
         for row in tx.open_table(FORWARD)?.iter()? {
