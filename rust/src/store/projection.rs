@@ -44,6 +44,9 @@ impl EntityIndex {
                     continue;
                 }
                 let mut effective: Option<&str> = None;
+                // A cluster mixing unrelated schemas cannot be assembled by
+                // readers either; leave it out instead of failing the build.
+                let mut incompatible = false;
                 let mut values = Vec::new();
                 for member in selection.clusters.members_or_self(first) {
                     let Some(local) = self.dict.local_id(member) else {
@@ -63,7 +66,7 @@ impl EntityIndex {
                                     if meta.iter().any(|a| a == old) {
                                         effective = Some(schema);
                                     } else if !model.ancestors[old].contains(schema) {
-                                        return Err(invalid("incompatible schemas").into());
+                                        incompatible = true;
                                     }
                                 }
                             } else {
@@ -76,6 +79,7 @@ impl EntityIndex {
                         })?;
                 }
                 if let Some(schema) = effective
+                    && !incompatible
                     && model.matchable.contains(schema)
                 {
                     batch.push((key.to_owned(), schema.to_owned(), values));
