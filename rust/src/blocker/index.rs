@@ -1,6 +1,7 @@
 //! Stage batches and pack the frozen posting lists and forward vectors.
 use super::ranking::{Weight, category};
-use super::{Entity, Key};
+use super::terms::terms;
+use super::{Entity, Fields, Key};
 use crate::{Result, invalid};
 use redb::{
     Database, MultimapTableDefinition, ReadableDatabase, ReadableMultimapTable, ReadableTable,
@@ -16,7 +17,7 @@ pub(super) const IDS: TableDefinition<&str, u32> = TableDefinition::new("ids");
 pub(super) const DOCS: TableDefinition<u32, (&str, u32, f64)> = TableDefinition::new("docs");
 pub(super) const FORWARD: TableDefinition<u32, &[u8]> = TableDefinition::new("forward");
 pub(super) const POSTINGS: TableDefinition<u32, &[u8]> = TableDefinition::new("postings");
-pub(super) const TERMS: TableDefinition<(&str, &str), u32> = TableDefinition::new("terms");
+pub(super) const TERMS: TableDefinition<u64, u32> = TableDefinition::new("terms");
 const INVERT: MultimapTableDefinition<u32, u32> = MultimapTableDefinition::new("invert");
 // The staging database lives only for the build.
 const STAGE_CACHE: usize = 64 << 20;
@@ -42,6 +43,7 @@ pub struct BlockerIndex {
     stage: Option<Stage>,
     pub(super) weights: Vec<Weight>,
     pub(super) schemas: HashMap<String, u32>,
+    fields: Fields,
     pub(super) compatible: HashSet<(u32, u32)>,
     pub(super) stats: Counters,
 }
@@ -53,13 +55,14 @@ impl BlockerIndex {
             stage: None,
             weights: vec![],
             schemas: HashMap::new(),
+            fields: Fields::new(),
             compatible: HashSet::new(),
             stats: Counters::new(),
         }
     }
     /// `cache` is the index's page cache in bytes, for the build and the
     /// searches that follow it.
-    pub fn create(path: &Path, compat: &[Key], cache: usize) -> Result<Self> {
+    pub fn create(path: &Path, compat: &[Key], fields: Fields, cache: usize) -> Result<Self> {
         std::fs::File::create_new(path)?;
         let db = Database::builder().set_cache_size(cache).create(path)?;
         let mut index = Self::new(db);
@@ -83,8 +86,23 @@ impl BlockerIndex {
                 .compatible
                 .insert((index.schemas[a], index.schemas[b]));
         }
+        index.fields = fields;
         index.stage = Some(Stage { db, _dir: dir });
         Ok(index)
+    }
+    /// Derive an entity's distinct terms, in term order.
+    pub(super) fn terms(&self, schema: &str, values: &[Key]) -> Vec<u64> {
+        let mut out = Vec::new();
+        if let Some(fields) = self.fields.get(schema) {
+            for (prop, value) in values {
+                if let Some(&kind) = fields.get(prop) {
+                    terms(kind, value, &mut out);
+                }
+            }
+        }
+        out.sort_unstable();
+        out.dedup();
+        out
     }
     pub fn add_batch(&mut self, rows: &[Entity]) -> Result<()> {
         let stage = self
@@ -110,8 +128,7 @@ impl BlockerIndex {
                 }
                 docs.insert(doc, (id.as_str(), sid, 0.0))?;
                 let mut terms = BTreeSet::new();
-                for (field, token) in keys {
-                    let key = (token.as_str(), field.as_str());
+                for key in self.terms(schema, keys) {
                     let found = vocab.get(key)?.map(|x| x.value());
                     let term = match found {
                         Some(t) => t,
@@ -152,7 +169,7 @@ impl BlockerIndex {
             let mut entity = tx.open_table(DOCS)?;
             let mut lookup = tx.open_table(IDS)?;
             let mut vectors = tx.open_table(FORWARD)?;
-            // Assign final IDs in lexical token order, independently of input order.
+            // Assign final IDs in term order, independently of input order.
             for (rank, entry) in terms.iter()?.enumerate() {
                 let (key, old) = entry?;
                 let term = u32::try_from(rank)?;
@@ -163,7 +180,7 @@ impl BlockerIndex {
                     df,
                     idf,
                     rank: term,
-                    category: category(key.value().1),
+                    category: category(key.value()),
                 };
                 vocab.insert(key.value(), term)?;
                 let mut bytes = Vec::with_capacity(df as usize * 4);
@@ -225,8 +242,8 @@ mod tests {
     fn reject_existing_or_unfinished_index() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("bad.redb");
-        let index = BlockerIndex::create(&path, &[], STAGE_CACHE)?;
-        assert!(BlockerIndex::create(&path, &[], STAGE_CACHE).is_err());
+        let index = BlockerIndex::create(&path, &[], Fields::new(), STAGE_CACHE)?;
+        assert!(BlockerIndex::create(&path, &[], Fields::new(), STAGE_CACHE).is_err());
         assert!(index.stats().is_err());
         Ok(())
     }

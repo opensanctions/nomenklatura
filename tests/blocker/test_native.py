@@ -9,17 +9,26 @@ from followthemoney import Dataset, StatementEntity
 from nomenklatura._core import BlockerIndex
 from nomenklatura.blocker.index import Index
 
+# One term per value: a code of three or more characters, a full day, or an
+# address word.
+KINDS = {"code": "identifier", "date": "date", "address": "address"}
+FIELDS = {"Person": KINDS, "Company": KINDS}
+
+
+def create(path: Path, *schemata: str) -> BlockerIndex:
+    return BlockerIndex.create(path, [(s, s) for s in schemata], FIELDS)
+
 
 def test_native_retrieval(tmp_path: Path):
     rows = [
-        ("z", "Person", [("np", "rare")]),
-        ("a", "Person", [("np", "rare"), ("np", "once")]),
-        ("b", "Person", [("np", "other")]),
-        ("c", "Company", [("np", "other")]),
+        ("z", "Person", [("code", "rare")]),
+        ("a", "Person", [("code", "rare"), ("code", "once")]),
+        ("b", "Person", [("code", "other")]),
+        ("c", "Company", [("code", "other")]),
     ]
     for n, order in enumerate((rows, rows[::-1])):
         path = tmp_path / f"{n}.redb"
-        idx = BlockerIndex.create(path, [("Person", "Person"), ("Company", "Company")])
+        idx = create(path, "Person", "Company")
         idx.add_batch(order)
         idx.finalize()
         assert idx.ids(0, 2) == [r[0] for r in order[:2]]
@@ -27,7 +36,7 @@ def test_native_retrieval(tmp_path: Path):
         assert list(idx.queue(1)) == [("z", "a", score)]
         assert idx.search_batch(rows[:3]) == [[("a", score)], [("z", score)], []]
         assert idx.search_batch(
-            [("x", "Person", []), ("q", "Company", [("np", "rare")])]
+            [("x", "Person", []), ("q", "Company", [("code", "rare")])]
         ) == [[], []]
         idx.close()
         idx.close()
@@ -36,8 +45,8 @@ def test_native_retrieval(tmp_path: Path):
 
 
 def test_zero_mass_and_ties(tmp_path: Path):
-    index = BlockerIndex.create(tmp_path / "ties.redb", [("Person", "Person")])
-    terms = [("np", "all"), ("np", "same")]
+    index = create(tmp_path / "ties.redb", "Person")
+    terms = [("code", "all"), ("code", "same")]
     index.add_batch(
         [("z", "Person", terms), ("a", "Person", terms), ("b", "Person", terms[:1])]
     )
@@ -81,17 +90,15 @@ def test_native_ftm(tmp_path: Path):
 
 def test_retrieval_limits_and_one_sided_pairs(tmp_path):
     # The last two records both nominate the first 50, never one another.
-    rows = [(f"a{i:02}", "Person", [("np", "tie")]) for i in range(52)]
-    rows.extend((f"b{i:03}", "Person", [("np", "common")]) for i in range(101))
-    with closing(
-        BlockerIndex.create(tmp_path / "limits.redb", [("Person", "Person")])
-    ) as index:
+    rows = [(f"a{i:02}", "Person", [("code", "tie")]) for i in range(52)]
+    rows.extend((f"b{i:03}", "Person", [("code", "common")]) for i in range(101))
+    with closing(create(tmp_path / "limits.redb", "Person")) as index:
         index.add_batch(rows)
         index.finalize()
         ties, common = index.search_batch(
             [
-                ("q", "Person", [("np", "tie")]),
-                ("r", "Person", [("np", "common")]),
+                ("q", "Person", [("code", "tie")]),
+                ("r", "Person", [("code", "common")]),
             ]
         )
         assert [key for key, _ in ties] == [key for key, _, _ in rows[:50]]
@@ -105,10 +112,10 @@ def test_retrieval_limits_and_one_sided_pairs(tmp_path):
 def test_top_pairs_bounded_union(tmp_path: Path):
     # Three identical records plus a background document for nonzero IDF.
     rows = [
-        (key, "Person", [("np", "shared" if key != "d" else "other")]) for key in "abcd"
+        (key, "Person", [("code", "shared" if key != "d" else "other")]) for key in "abcd"
     ]
     for n, order in enumerate([rows, rows[::-1]]):
-        index = BlockerIndex.create(tmp_path / f"union{n}.redb", [("Person", "Person")])
+        index = create(tmp_path / f"union{n}.redb", "Person")
         try:
             index.add_batch(order)
             index.finalize()
@@ -123,10 +130,11 @@ def test_top_pairs_bounded_union(tmp_path: Path):
 def test_ranking_arithmetic(tmp_path):
     from math import log, sqrt
 
-    # Three name representations with different frequencies, plus a date.
-    n, part, symbol, date = ("name", "n"), ("np", "p"), ("sy", "s"), ("date", "d")
+    # Three terms of one kind with different frequencies, plus a date.
+    n, part, symbol = ("code", "nnn"), ("code", "ppp"), ("code", "sss")
+    date = ("date", "2001-02-01")
     a = [n, part, symbol, date]
-    b = [*a, ("country", "q")]
+    b = [*a, ("address", "qqq")]
     rows = [
         ("a", "Person", a + [n]),
         ("b", "Person", b),
@@ -141,7 +149,7 @@ def test_ranking_arithmetic(tmp_path):
     expected = saturated * cosine**0.25
     for i, order in enumerate((rows, rows[::-1])):
         path = tmp_path / f"order-{i}.redb"
-        with closing(BlockerIndex.create(path, [("Person", "Person")])) as idx:
+        with closing(create(path, "Person")) as idx:
             for row in order:
                 idx.add_batch([row])
             idx.finalize()
@@ -160,15 +168,16 @@ def test_ranking_arithmetic(tmp_path):
 
 
 def test_rank_before_truncation(tmp_path):
-    idx = BlockerIndex.create(tmp_path / "sparse.redb", [("Person", "Person")])
+    idx = create(tmp_path / "sparse.redb", "Person")
     try:
         # The sparse exact match has little information. Extra fields lower
         # cosine for the stronger pair but leave its shared evidence intact.
+        day = ("date", "2001-02-01")
         idx.add_batch(
-            [(k, "Person", [("np", "x")]) for k in ("a", "b")]
+            [(k, "Person", [("code", "xxx")]) for k in ("a", "b")]
             + [
-                ("c", "Person", [("np", "y"), ("date", "d")]),
-                ("d", "Person", [("np", "y"), ("date", "d"), ("np", "extra")]),
+                ("c", "Person", [("code", "yyy"), day]),
+                ("d", "Person", [("code", "yyy"), day, ("code", "extra")]),
             ]
         )
         idx.finalize()

@@ -89,8 +89,8 @@ impl BlockerIndex {
                     .value()
                     .1
             } else {
-                for (field, token) in keys {
-                    if let Some(value) = vocab.get((token.as_str(), field.as_str()))? {
+                for term in self.terms(schema, keys) {
+                    if let Some(value) = vocab.get(term)? {
                         terms.push(value.value());
                     }
                 }
@@ -166,20 +166,34 @@ impl BlockerIndex {
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn row(id: &str, terms: &[&str]) -> Entity {
+    use crate::blocker::{Fields, Kind};
+
+    fn row(id: &str, codes: &[&str]) -> Entity {
         (
             id.into(),
             "Person".into(),
-            terms.iter().map(|t| ("np".into(), t.to_string())).collect(),
+            codes
+                .iter()
+                .map(|c| ("code".into(), c.to_string()))
+                .collect(),
         )
+    }
+
+    fn fields() -> Fields {
+        let props = [("code".to_owned(), Kind::Identifier)];
+        Fields::from([("Person".to_owned(), props.into())])
     }
 
     #[test]
     fn bounded_lists_score_unopened_terms() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("test.redb");
-        let mut index =
-            BlockerIndex::create(&path, &[("Person".into(), "Person".into())], 64 << 20)?;
+        let mut index = BlockerIndex::create(
+            &path,
+            &[("Person".into(), "Person".into())],
+            fields(),
+            64 << 20,
+        )?;
         index.add_batch(&[row("z", &["rare", "rare", "common"]), row("a", &["rare"])])?;
         // A failed batch must not leave the first row behind.
         assert!(

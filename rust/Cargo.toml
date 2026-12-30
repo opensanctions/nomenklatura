@@ -16,7 +16,9 @@ crate-type = ["cdylib", "rlib"]
 python = ["dep:pyo3"]
 
 [dependencies]
+any_ascii = "0.3"
 hashbrown = { version = "0.17", default-features = false }
 pyo3 = { version = "0.30", optional = true }
 redb = "5"
 tempfile = "3"
+xxhash-rust = { version = "0.8", features = ["xxh3"] }

@@ -1,21 +1,31 @@
 # Blocking index
 
-The blocking index finds candidate duplicate pairs by shared tokens, so that only a small fraction of all possible entity pairs needs to be scored.
+The blocking index finds candidate duplicate pairs by shared terms, so that only a small fraction of all possible entity pairs needs to be scored.
 
-Comparing every entity against every other entity is quadratic: a dataset of one million entities has half a trillion pairs. Blocking cuts this down by tokenizing each entity — into name parts, phonetic forms, identifiers, and words — and only pairing entities that share at least one token. Each candidate pair gets a rough similarity score that weighs shared tokens by their rarity across the index and per-field boost factors. That score ranks candidates for the more expensive [matching](matching.md) stage; it is not itself a match decision.
+Comparing every entity against every other entity is quadratic: a dataset of one million entities has half a trillion pairs. Blocking cuts this down by deriving terms from each entity and only pairing entities that share at least one. Each candidate pair gets a rough similarity score that weighs shared terms by their rarity across the index. That score ranks candidates for the more expensive [matching](matching.md) stage; it is not itself a match decision.
 
-The index is backed by [DuckDB](https://duckdb.org/). It keeps data in memory and spills to disk as it approaches the configured memory limit. Two environment variables control resource use:
+The index is a temporary [redb](https://www.redb.org/) file, built for one run and deleted when it is closed. The `nk xref` command builds it under its data path (`nomenklatura.data/xref-index` by default) and feeds the resulting candidate pairs to a scoring algorithm. See the [deduplication tutorial](../tutorial.md) for the full workflow.
 
-- `NOMENKLATURA_DUCKDB_MEMORY` — memory limit in megabytes for the DuckDB buffer manager (e.g. `4000`). DuckDB uses more memory than this setting in total, so leave headroom.
-- `NOMENKLATURA_DUCKDB_THREADS` — number of threads DuckDB may use.
+## Terms
 
-The redb index used by xref and local enrichment has its own setting:
+Terms are derived from the values of matchable properties, by the same native code for indexed entities and for the entities matched against them. The type of a property decides how its values are read:
 
-- `NOMENKLATURA_BLOCKER_CACHE` — page cache in megabytes for the index, while it is built and searched (default `64`). `Index` also takes it as `cache_mb`. This is a cache size, not a memory limit: the process grows by two to three times any increase.
+| Kind | Property types | Terms |
+|---|---|---|
+| name | name | each word of three or more characters (two or more outside ASCII), and its transliteration to ASCII; the sorted ASCII words of the name as one fingerprint; the consonant skeleton of each word; each sorted pair of skeletons, for names with two to eight of them |
+| identifier | identifier, phone, email, url, ip | the value in uppercase, reduced to ASCII letters and digits, if three or more remain |
+| date | date | the full day; a year or a month yields nothing |
+| address | address | each word of three or more characters, transliterated to ASCII |
 
-When matching a batch of entities against the index (enrichment), each subject's candidate list is truncated inside the query: at most `max_candidates` candidates (default 75), and only candidates scoring at least `min_score_ratio` (default 0.1) of that subject's best candidate score. Set `min_score_ratio: 0` to disable the relative floor. The whole batch is matched in one query; every operator in it spills to disk under the memory limit, and on severely constrained hosts reducing `NOMENKLATURA_DUCKDB_THREADS` lowers the per-query memory footprint further.
+- **Words of a name** are lowercased and split on whitespace and punctuation. Apostrophes, and the soft and hard signs that transliteration writes as quotes, are removed without splitting the word, so `O'Brien` is `obrien` and `Ольга` is `olga`.
+- **A skeleton** is an ASCII word without `a e i o u y w` and with doubled letters collapsed, of at least two letters: `Mohammed` and `Muhamad` are both `mhmd`.
+- **URLs** lose their scheme and a leading `www.` before the identifier rule applies.
 
-The `nk xref` command builds a blocking index under its data path (`nomenklatura.data/xref-index` by default) and feeds the resulting candidate pairs to a scoring algorithm. See the [deduplication tutorial](../tutorial.md) for the full workflow.
+The kind is also the category of evidence in the score: several shared terms of one kind count for less than the same number spread over kinds.
+
+## Retrieval
+
+Each entity's shortlist is found by reading the posting lists of its rarest terms first, until a budget of 100 postings is used. The entities found are scored on all the terms they share with the query, and the best 50 of compatible schema are kept. Cross-referencing combines the shortlists of all entities into one queue of the best pairs.
 
 ## Interface
 

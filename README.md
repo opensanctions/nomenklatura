@@ -144,11 +144,11 @@ The iterator reads each pair against the current graph so merges between
 yields are visible. The raw queue budget includes pairs skipped because
 of existing judgements.
 
-With a redb store, xref builds the index from
-[projected property values](plans/native-tokenization.md). Python uses
-Rigour to normalize literal names and emits name parts, exact identifiers
-and full dates. Other stores and enrichment use the full FtM tokenizer.
-Enrichment applies the same rules to targets and subjects.
+The index derives its terms from property values in native code: names,
+identifiers, phone numbers, email addresses, URLs, full dates and addresses.
+With a redb store, xref reads those values without assembling entities;
+other stores pass the values of assembled entities. Enrichment applies the
+same rules to targets and subjects.
 
 ```python
 from contextlib import closing

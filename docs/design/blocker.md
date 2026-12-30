@@ -63,9 +63,9 @@ values of all its members, so a well-merged entity carries many names and
 identifiers and collides with more of the index than a single source record.
 
 What it uses of an entity is the evidence a person would use: names and
-their parts, recognised name elements that are shared between scripts and
-spellings, identifiers, dates, countries, phone numbers, email addresses,
-address words and distinctive words from other text.
+their words, forms of those words that are shared between scripts and
+spellings, identifiers, dates, phone numbers, email addresses, web addresses
+and address words.
 
 The property of this data that drives everything else is skew. Most terms
 belong to one or a handful of entities and are cheap and decisive. A small
@@ -137,12 +137,6 @@ Recall is currently given up in these places, each for a resource reason:
 | Shortlist cap per entity | counterparts beyond the cap for an entity with many plausible ones | memory and matcher calls per entity |
 | Queue cap per run | everything ranked below the cap, until a later run | holding and scoring an unbounded queue |
 | Queue chosen without judgements | undecided pairs displaced by decided ones that rank higher | consulting the linker during selection |
-| Reduced evidence in the projected build | pairs that only collide on a name in another script, an address, a phone number or an email | assembling every entity to tokenize it |
-
-The last row applies to cross-referencing from a store that can project
-values without assembling entities. That build uses names as written,
-identifiers and full dates. Names in different scripts collide only when an
-entity already carries both forms.
 
 ## Resources
 

@@ -86,7 +86,7 @@ The result, `data/entities.json`, is a stream of FtM entities combining all thre
 
 ## Step 5: find duplicate candidates with xref
 
-`nk xref` builds a [blocking index](reference/blocker.md) over the entities, so only pairs that share tokens — name parts, phonetic forms, identifiers — are considered. Each candidate pair is then scored by a [matching algorithm](reference/matching.md); the default for `xref` is `er-unstable`, a regression model trained for deduplication.
+`nk xref` builds a [blocking index](reference/blocker.md) over the entities, so only pairs that share terms — name words, identifiers, dates — are considered. Each candidate pair is then scored by a [matching algorithm](reference/matching.md); the default for `xref` is `er-unstable`, a regression model trained for deduplication.
 
 ```bash
 nk xref -a 0.96 data/entities.json

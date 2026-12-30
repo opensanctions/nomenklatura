@@ -1,3 +1,5 @@
+use super::terms::KIND_SHIFT;
+
 /// Discount repeated evidence within each category and lightly normalize
 /// for record length. Only the ER matcher produces a confidence score.
 pub(super) fn score(common: f64, product: f64, hits: &mut [Weight]) -> f64 {
@@ -13,17 +15,9 @@ pub(super) fn score(common: f64, product: f64, hits: &mut [Weight]) -> f64 {
     (evidence * cosine.sqrt().sqrt() * 1e12).round() / 1e12
 }
 
-pub(super) fn category(field: &str) -> u8 {
-    match field {
-        "name" | "np" | "sy" => 0,
-        "identifier" => 1,
-        "date" => 2,
-        "address" => 3,
-        "country" => 4,
-        "phone" => 5,
-        "email" => 6,
-        _ => 7, // generic words
-    }
+/// Terms from one kind of value are one category of evidence.
+pub(super) fn category(term: u64) -> u8 {
+    (term >> KIND_SHIFT) as u8
 }
 
 #[derive(Default, Clone, Copy)]

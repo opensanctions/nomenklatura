@@ -1,11 +1,13 @@
 """A single, temporary retrieval index for xref and local enrichment."""
 
+from __future__ import annotations
+
 from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
 from itertools import islice
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from typing import Generic, TypeVar
+from typing import TYPE_CHECKING, Generic, TypeVar
 
 from followthemoney import DS, SE, StatementEntity, model
 from rigour.reset import reset_caches
@@ -13,10 +15,12 @@ from rigour.reset import reset_caches
 from nomenklatura import settings
 from nomenklatura._core import BlockerIndex, PairQueue
 from nomenklatura.blocker.projection import XrefProjection
-from nomenklatura.blocker.tokenizer import tokenize_entity
 from nomenklatura.resolver import Identifier, LiveLinker
 from nomenklatura.store.base import View
 from nomenklatura.store.redb import RedbView
+
+if TYPE_CHECKING:
+    from nomenklatura._core import IndexRow
 
 BlockingMatches = list[tuple[Identifier, float]]
 R = TypeVar("R")
@@ -29,12 +33,14 @@ def batched(iterable: Iterable[R], n: int) -> Iterator[tuple[R, ...]]:
 
 
 def rows(
-    entities: Iterable[StatementEntity],
-) -> Iterator[tuple[str, str, list[tuple[str, str]]]]:
+    entities: Iterable[StatementEntity], fields: dict[str, dict[str, str]]
+) -> Iterator[IndexRow]:
+    """Reduce entities to the property values the blocker derives terms from."""
     for entity in entities:
         if entity.id is not None and entity.schema.matchable:
-            terms = {(field, token[:40]) for field, token in tokenize_entity(entity)}
-            yield entity.id, entity.schema.name, sorted(terms)
+            props = fields[entity.schema.name]
+            values = [(p.name, v) for p, v in entity.itervalues() if p.name in props]
+            yield entity.id, entity.schema.name, values
 
 
 class Index(Generic[DS, SE]):
@@ -50,6 +56,7 @@ class Index(Generic[DS, SE]):
         self.path = path
         self._work: TemporaryDirectory[str] | None = None
         self._index: BlockerIndex | None = None
+        self._projection = XrefProjection()
 
     @property
     def _reader(self) -> BlockerIndex:
@@ -69,7 +76,9 @@ class Index(Generic[DS, SE]):
         self._work = TemporaryDirectory(dir=self.path)
         try:
             path = Path(self._work.name) / "blocker.redb"
-            self._index = BlockerIndex.create(path, compatibility, self.cache_mb)
+            self._index = BlockerIndex.create(
+                path, compatibility, self._projection.fields, self.cache_mb
+            )
             yield self._index
             self._index.finalize()
         except BaseException:
@@ -77,24 +86,21 @@ class Index(Generic[DS, SE]):
             raise
 
     def build(self) -> None:
-        """Use the same FtM tokenizer as match_entities for registry lookups."""
+        """Index every matchable entity of the view, from assembled entities."""
         with self._writer() as writer:
             schemata = list(model.matchable_schemata())
             entities = self.view.entities(include_schemata=schemata)
-            for batch in batched(rows(entities), 5000):
+            for batch in batched(rows(entities, self._projection.fields), 5000):
                 writer.add_batch(list(batch))
 
     def _build_xref(self) -> None:
-        """Internal pairs use the same frozen terms on both sides."""
+        """Index the view from projected values where the store offers them."""
         view = self.view
         if not isinstance(view, RedbView):
             self.build()
             return
         with self._writer() as writer:
-            projection = XrefProjection()
-            projection.scan(
-                view, lambda batch: writer.add_batch(projection.tokenize(batch))
-            )
+            self._projection.scan(view, writer.add_batch)
 
     def stats(self) -> dict[str, int]:
         return self._reader.stats()
@@ -152,7 +158,7 @@ class Index(Generic[DS, SE]):
         self, entities: Iterable[StatementEntity]
     ) -> Iterator[tuple[Identifier, BlockingMatches]]:
         """Include empty groups so confirmed matches survive failed discovery."""
-        for batch in batched(rows(entities), 128):
+        for batch in batched(rows(entities, self._projection.fields), 128):
             results = self._reader.search_batch(list(batch))
             for (sid, _, _), matches in zip(batch, results, strict=True):
                 yield (

@@ -19,12 +19,13 @@ class PairQueue:
     ) -> tuple[str, EntityGroup, str, EntityGroup, float] | None: ...
 
 class BlockerIndex:
-    """Immutable rare-first index. Each row is an ID, schema and field/token pairs."""
+    """Immutable rare-first index. Each row is an ID, schema and property values."""
 
     @staticmethod
     def create(
         path: str | PathLike[str],
         compatibility: list[tuple[str, str]],
+        fields: dict[str, dict[str, str]],
         cache_mb: int = 64,
     ) -> BlockerIndex: ...
     def add_batch(self, rows: list[IndexRow]) -> None: ...

@@ -64,7 +64,6 @@ def worker(args):
 
     from nomenklatura._core import BlockerIndex
     from nomenklatura.blocker.index import Index, rows
-    from nomenklatura.blocker.projection import XrefProjection
     from nomenklatura.matching import DefaultAlgorithm
     from nomenklatura.resolver import LiveLinker
     from nomenklatura.store.redb import RedbStore
@@ -88,6 +87,7 @@ def worker(args):
     idx = BlockerIndex.create(
         root / "index.redb",
         [(s.name, o.name) for s in schemas for o in s.matchable_schemata],
+        index._projection.fields,
     )
     index._index = idx
     if args.variant == "python":
@@ -99,21 +99,18 @@ def worker(args):
             if not batch:
                 break
             start = time.perf_counter()
-            terms = list(rows(batch))
+            terms = list(rows(batch, index._projection.fields))
             times["tokenize"] += time.perf_counter() - start
             start = time.perf_counter()
             idx.add_batch(terms)
             times["insert"] += time.perf_counter() - start
         del entities, batch
     else:
-        projection = XrefProjection()
+        projection = index._projection
 
         def consume(batch):
             start = time.perf_counter()
-            terms = projection.tokenize(batch)
-            times["tokenize"] += time.perf_counter() - start
-            start = time.perf_counter()
-            idx.add_batch(terms)
+            idx.add_batch(batch)
             times["insert"] += time.perf_counter() - start
 
         start = time.perf_counter()

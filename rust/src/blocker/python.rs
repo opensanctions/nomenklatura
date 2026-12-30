@@ -1,8 +1,9 @@
-use super::{BlockerIndex, Entity, Key, Matches};
+use super::{BlockerIndex, Entity, Fields, Key, Kind, Matches};
 use crate::python::index_error;
 use crate::xref::python::PyPairQueue;
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
+use std::collections::HashMap;
 use std::path::PathBuf;
 
 #[pyclass(name = "BlockerIndex", module = "nomenklatura._core")]
@@ -17,14 +18,24 @@ impl PyBlockerIndex {
 #[pymethods]
 impl PyBlockerIndex {
     #[staticmethod]
-    #[pyo3(signature = (path, compatibility, cache_mb=64))]
+    #[pyo3(signature = (path, compatibility, fields, cache_mb=64))]
     fn create(
         py: Python<'_>,
         path: PathBuf,
         compatibility: Vec<Key>,
+        fields: HashMap<String, HashMap<String, String>>,
         cache_mb: usize,
     ) -> PyResult<Self> {
-        py.detach(|| BlockerIndex::create(&path, &compatibility, cache_mb << 20))
+        let mut kinds = Fields::new();
+        for (schema, props) in fields {
+            let kinds = kinds.entry(schema).or_default();
+            for (prop, kind) in props {
+                let kind = Kind::parse(&kind)
+                    .ok_or_else(|| PyValueError::new_err(format!("unknown term kind: {kind}")))?;
+                kinds.insert(prop, kind);
+            }
+        }
+        py.detach(|| BlockerIndex::create(&path, &compatibility, kinds, cache_mb << 20))
             .map(|i| Self(Some(i)))
             .map_err(index_error)
     }
@@ -40,7 +51,7 @@ impl PyBlockerIndex {
         let i = self.inner()?;
         py.detach(|| i.ids(start, count)).map_err(index_error)
     }
-    fn stats(&mut self) -> PyResult<std::collections::HashMap<&'static str, u64>> {
+    fn stats(&mut self) -> PyResult<HashMap<&'static str, u64>> {
         self.inner()?.stats().map_err(index_error)
     }
     fn search_batch(&mut self, py: Python<'_>, subjects: Vec<Entity>) -> PyResult<Vec<Matches>> {

@@ -6,7 +6,7 @@ from followthemoney import Dataset, Statement, model
 from nomenklatura import Judgement
 from nomenklatura._core import BlockerIndex, PairQueue
 from nomenklatura.blocker import Index
-from nomenklatura.blocker.projection import XrefProjection, terms
+from nomenklatura.blocker.projection import XrefProjection
 from nomenklatura.resolver import Linker
 from nomenklatura.store.redb import RedbStore
 from tests.store.util import build
@@ -48,47 +48,18 @@ def test_native_projection(tmp_path, resolver):
             assert expected[head] == "Company"
             # Exact schema compatibility makes a wrong effective schema observable.
             compat = [(x, x) for x in ("Company", "LegalEntity")]
-            with closing(
-                BlockerIndex.create(tmp_path / f"{external}.redb", compat)
-            ) as idx:
-                projection.scan(
-                    view,
-                    lambda batch: idx.add_batch(projection.tokenize(batch)),
-                )
+            path = tmp_path / f"{external}.redb"
+            with closing(BlockerIndex.create(path, compat, projection.fields)) as idx:
+                projection.scan(view, idx.add_batch)
                 idx.finalize()
                 assert set(idx.ids(0, 100)) == set(expected)
-                for token, present in (
-                    ("first", True),
-                    ("second", True),
-                    ("international", external),
+                for name, present in (
+                    ("First", True),
+                    ("Second", True),
+                    ("International", external),
                 ):
-                    matches = idx.search_batch([("q", "Company", [("np", token)])])
+                    matches = idx.search_batch([("q", "Company", [("name", name)])])
                     assert [i for i, _ in matches[0]] == ([head] if present else [])
-
-
-def test_projected_terms():
-    fields = {"name": "name", "alias": "name", "id": "identifier", "dob": "date"}
-    values = [
-        ("name", "Straße, МОСКВА. 北京"),
-        ("alias", "STRASSE Москва 北京"),
-        ("name", "..."),
-        ("id", "pl-000098/23"),
-        ("id", "pl-000098/23"),
-        ("id", ""),
-        ("dob", "2000"),
-        ("dob", "2000-03"),
-        ("dob", "2001-02-01"),
-        ("dob", "200X-01-02"),
-        ("other", "ignored"),
-    ]
-    assert terms(fields, values) == [
-        ("date", "2001-02-01"),
-        ("identifier", "pl-000098/23"),
-        ("name", "strasse москва 北京"),
-        ("np", "strasse"),
-        ("np", "москва"),
-        ("np", "北京"),
-    ]
 
 
 def test_projection_batches(tmp_path, resolver):
@@ -108,8 +79,8 @@ def test_projection_batches(tmp_path, resolver):
 
         def collect(batch):
             sizes.append(len(batch))
-            for key, schema, tokens in projection.tokenize(batch):
-                assert schema == "Company" and tokens == []
+            for key, schema, values in batch:
+                assert schema == "Company" and values == []
                 ids.add(key)
 
         projection.scan(store.default_view(), collect)
@@ -121,13 +92,18 @@ def test_projection_interruption(tmp_path, resolver, monkeypatch):
     ds, path = source(tmp_path)
     work = tmp_path / "index"
 
-    def broken(self, batch):
+    scan = XrefProjection.scan
+
+    def interrupted(batch):
         raise RuntimeError("interrupted")
+
+    def broken(self, view, consume):
+        scan(self, view, interrupted)
 
     with closing(RedbStore(ds, resolver.linker, path)) as store:
         index = Index(store.default_view(), work)
         with monkeypatch.context() as patch:
-            patch.setattr(XrefProjection, "tokenize", broken)
+            patch.setattr(XrefProjection, "scan", broken)
             with pytest.raises(RuntimeError, match="interrupted"):
                 index._build_xref()
         assert not list(work.iterdir())
@@ -249,13 +225,14 @@ def test_qids_are_consumer_policy(tmp_path, resolver, db_session):
 
 def test_queue_survives_index_close(tmp_path):
     rows = [
-        (k, "Person", [("np", w)])
+        (k, "Person", [("name", w)])
         for k, w in zip("abcd", ["same", "same", "same", "other"], strict=True)
     ]
+    fields = {"Person": {"name": "name"}}
     results = []
     for n, size in enumerate((1, 4)):
         path = tmp_path / f"{n}.redb"
-        with closing(BlockerIndex.create(path, [("Person", "Person")])) as index:
+        with closing(BlockerIndex.create(path, [("Person", "Person")], fields)) as index:
             for start in range(0, len(rows), size):
                 index.add_batch(rows[start : start + size])
             index.finalize()
