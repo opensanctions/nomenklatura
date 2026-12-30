@@ -23,9 +23,17 @@ Terms are derived from the values of matchable properties, by the same native co
 
 The kind is also the category of evidence in the score: several shared terms of one kind count for less than the same number spread over kinds.
 
+## Build
+
+A term is stored as a 64-bit hash, so the index keeps no vocabulary. Entities are added in batches; their postings go to a sort buffer of fixed size (64 MB) that is written to a temporary file next to the index whenever it is full. Finalizing merges those files twice: once by term, to write each term's list of entities, and once by entity, to write each entity's terms together with how many entities carry them. Memory during a build is therefore the sort buffer plus redb's cache, whatever the number of entities or distinct terms. The temporary files take about as much disk as the postings themselves and are gone when the build ends.
+
+The redb index used by xref and local enrichment has its own setting:
+
+- `NOMENKLATURA_BLOCKER_CACHE` — page cache in megabytes for the index, while it is built and searched (default `64`). `Index` also takes it as `cache_mb`. This is a cache size, not a memory limit: the process grows by two to three times any increase.
+
 ## Retrieval
 
-Each entity's shortlist is found by reading the posting lists of its rarest terms first, until a budget of 100 postings is used. The entities found are scored on all the terms they share with the query, and the best 50 of compatible schema are kept. Cross-referencing combines the shortlists of all entities into one queue of the best pairs.
+Each entity's shortlist is found by reading the posting lists of its rarest terms first, until a budget of postings is used: a term whose list no longer fits in what is left ends the search. The budget is 150 unless the `posting_budget` option of the index says otherwise (`xref` takes it in `blocker_options`). It is the main lever on runtime; a larger budget reaches candidates that only share more common terms. A term is rarer the fewer entities carry it; for an entity that is not itself in the index, as in enrichment, that count is the length of the term's list. The entities found are scored on all the terms they share with the query, and the best 50 of compatible schema are kept. Cross-referencing combines the shortlists of all entities into one queue of the best pairs.
 
 ## Interface
 

@@ -7,7 +7,7 @@ from contextlib import contextmanager
 from itertools import islice
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from typing import TYPE_CHECKING, Generic, TypeVar
+from typing import TYPE_CHECKING, Any, Generic, TypeVar
 
 from followthemoney import DS, SE, StatementEntity, model
 from rigour.reset import reset_caches
@@ -47,9 +47,23 @@ class Index(Generic[DS, SE]):
     """Own a frozen view's temporary index until close().
 
     `cache_mb` is the index's page cache, used while it is built and
-    searched; leave it out to use `NOMENKLATURA_BLOCKER_CACHE`."""
+    searched; leave it out to use `NOMENKLATURA_BLOCKER_CACHE`.
 
-    def __init__(self, view: View[DS, SE], path: Path, cache_mb: int | None = None):
+    The `posting_budget` option sets how many postings each search may read,
+    rarest terms first. It is the main lever on runtime: a larger budget
+    reaches candidates that only share more common terms, at a cost that
+    grows with it.
+    """
+
+    def __init__(
+        self,
+        view: View[DS, SE],
+        path: Path,
+        cache_mb: int | None = None,
+        options: dict[str, Any] | None = None,
+    ):
+        budget = (options or {}).get("posting_budget")
+        self.posting_budget = None if budget is None else int(budget)
         self.consumed = 0
         self.cache_mb = settings.BLOCKER_CACHE if cache_mb is None else cache_mb
         self.view = view
@@ -77,7 +91,11 @@ class Index(Generic[DS, SE]):
         try:
             path = Path(self._work.name) / "blocker.redb"
             self._index = BlockerIndex.create(
-                path, compatibility, self._projection.fields, self.cache_mb
+                path,
+                compatibility,
+                self._projection.fields,
+                self.cache_mb,
+                self.posting_budget,
             )
             yield self._index
             self._index.finalize()

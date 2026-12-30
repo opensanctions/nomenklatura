@@ -25,5 +25,4 @@ pub(super) struct Weight {
     pub(super) category: u8,
     pub(super) df: u32,
     pub(super) idf: f64,
-    pub(super) rank: u32,
 }

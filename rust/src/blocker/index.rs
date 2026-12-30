@@ -1,26 +1,28 @@
-//! Stage batches and pack the frozen posting lists and forward vectors.
-use super::ranking::{Weight, category};
+//! Build the frozen posting lists and forward vectors by external sort, so
+//! that memory stays within a fixed buffer whatever the size of the scope.
+use super::runs::Sorter;
 use super::terms::terms;
 use super::{Entity, Fields, Key};
 use crate::{Result, invalid};
-use redb::{
-    Database, MultimapTableDefinition, ReadableDatabase, ReadableMultimapTable, ReadableTable,
-    ReadableTableMetadata, TableDefinition,
-};
-use std::collections::{BTreeSet, HashMap, HashSet};
-use std::path::Path;
-use tempfile::TempDir;
+use redb::{Database, ReadableDatabase, ReadableTable, ReadableTableMetadata, TableDefinition};
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
 
 type Counters = HashMap<&'static str, u64>;
 
 pub(super) const IDS: TableDefinition<&str, u32> = TableDefinition::new("ids");
+/// Entity ID, schema and the summed idf of the document's terms.
 pub(super) const DOCS: TableDefinition<u32, (&str, u32, f64)> = TableDefinition::new("docs");
+/// A document's terms in term order, each with its document frequency.
 pub(super) const FORWARD: TableDefinition<u32, &[u8]> = TableDefinition::new("forward");
-pub(super) const POSTINGS: TableDefinition<u32, &[u8]> = TableDefinition::new("postings");
-pub(super) const TERMS: TableDefinition<u64, u32> = TableDefinition::new("terms");
-const INVERT: MultimapTableDefinition<u32, u32> = MultimapTableDefinition::new("invert");
-// The staging database lives only for the build.
-const STAGE_CACHE: usize = 64 << 20;
+/// The documents that carry a term, in document order.
+pub(super) const POSTINGS: TableDefinition<u64, &[u8]> = TableDefinition::new("postings");
+
+/// Postings read per query unless the index is created with another budget.
+pub const DEFAULT_POSTING_BUDGET: usize = 150;
+
+/// Memory held by the sort of postings during a build.
+const SORT_BUFFER: usize = 64 << 20;
 
 pub(super) fn unpack(data: &[u8]) -> impl Iterator<Item = u32> + '_ {
     data.as_chunks::<4>()
@@ -29,67 +31,95 @@ pub(super) fn unpack(data: &[u8]) -> impl Iterator<Item = u32> + '_ {
         .copied()
         .map(u32::from_le_bytes)
 }
-fn pack(ids: impl Iterator<Item = u32>) -> Vec<u8> {
-    ids.flat_map(u32::to_le_bytes).collect()
-}
 
-struct Stage {
-    db: Database,
-    _dir: TempDir,
+/// Read a forward vector as (term, document frequency) entries.
+pub(super) fn vector(data: &[u8]) -> impl Iterator<Item = (u64, u32)> + '_ {
+    data.as_chunks::<12>().0.iter().map(|entry| {
+        let (term, df) = entry.split_at(8);
+        (
+            u64::from_le_bytes(term.try_into().unwrap()),
+            u32::from_le_bytes(df.try_into().unwrap()),
+        )
+    })
 }
 
 pub struct BlockerIndex {
     pub(super) db: Database,
-    stage: Option<Stage>,
-    pub(super) weights: Vec<Weight>,
+    /// Postings as (term, document), until the index is finalized.
+    stage: Option<Sorter<(u64, u32)>>,
+    buffer: usize,
+    scratch: PathBuf,
     pub(super) schemas: HashMap<String, u32>,
     fields: Fields,
     pub(super) compatible: HashSet<(u32, u32)>,
+    /// Postings a query may read, rarest terms first. A term whose list
+    /// does not fit in what is left ends the search.
+    pub(super) budget: usize,
+    pub(super) entities: u64,
     pub(super) stats: Counters,
 }
 
 impl BlockerIndex {
-    fn new(db: Database) -> Self {
-        Self {
-            db,
-            stage: None,
-            weights: vec![],
-            schemas: HashMap::new(),
-            fields: Fields::new(),
-            compatible: HashSet::new(),
-            stats: Counters::new(),
+    /// Start an index at `path`, which must not exist. `compat` lists the
+    /// schema pairs that may match and `fields` selects the properties read.
+    /// `budget` is the number of postings each search may read, the main
+    /// lever on its cost and its recall. `cache` is the index's page cache
+    /// in bytes, for the build and the searches that follow it.
+    pub fn create(
+        path: &Path,
+        compat: &[Key],
+        fields: Fields,
+        cache: usize,
+        budget: Option<usize>,
+    ) -> Result<Self> {
+        let budget = budget.unwrap_or(DEFAULT_POSTING_BUDGET);
+        if budget < 1 {
+            return Err(invalid("posting budget must be at least 1").into());
         }
-    }
-    /// `cache` is the index's page cache in bytes, for the build and the
-    /// searches that follow it.
-    pub fn create(path: &Path, compat: &[Key], fields: Fields, cache: usize) -> Result<Self> {
-        std::fs::File::create_new(path)?;
-        let db = Database::builder().set_cache_size(cache).create(path)?;
-        let mut index = Self::new(db);
-        let dir = tempfile::tempdir_in(path.parent().unwrap_or(Path::new(".")))?;
-        let db = Database::builder()
-            .set_cache_size(STAGE_CACHE)
-            .create(dir.path().join("stage.redb"))?;
-        let tx = db.begin_write()?;
-        tx.open_table(IDS)?;
-        tx.open_table(TERMS)?;
-        tx.open_table(DOCS)?;
-        tx.open_table(FORWARD)?;
-        tx.open_multimap_table(INVERT)?;
-        tx.commit()?;
-        for (a, b) in compat {
-            for s in [a, b] {
-                let next = u32::try_from(index.schemas.len())?;
-                index.schemas.entry(s.clone()).or_insert(next);
-            }
-            index
-                .compatible
-                .insert((index.schemas[a], index.schemas[b]));
-        }
-        index.fields = fields;
-        index.stage = Some(Stage { db, _dir: dir });
+        let mut index = Self::with_buffer(path, compat, fields, cache, SORT_BUFFER)?;
+        index.budget = budget;
         Ok(index)
     }
+
+    fn with_buffer(
+        path: &Path,
+        compat: &[Key],
+        fields: Fields,
+        cache: usize,
+        buffer: usize,
+    ) -> Result<Self> {
+        std::fs::File::create_new(path)?;
+        let db = Database::builder().set_cache_size(cache).create(path)?;
+        let tx = db.begin_write()?;
+        tx.open_table(IDS)?;
+        tx.open_table(DOCS)?;
+        tx.open_table(FORWARD)?;
+        tx.open_table(POSTINGS)?;
+        tx.commit()?;
+        let mut schemas = HashMap::new();
+        let mut compatible = HashSet::new();
+        for (a, b) in compat {
+            for s in [a, b] {
+                let next = u32::try_from(schemas.len())?;
+                schemas.entry(s.clone()).or_insert(next);
+            }
+            compatible.insert((schemas[a], schemas[b]));
+        }
+        let scratch = path.parent().unwrap_or(Path::new(".")).to_owned();
+        Ok(Self {
+            db,
+            stage: Some(Sorter::new(&scratch, buffer)),
+            buffer,
+            scratch,
+            schemas,
+            fields,
+            compatible,
+            budget: DEFAULT_POSTING_BUDGET,
+            entities: 0,
+            stats: Counters::new(),
+        })
+    }
+
     /// Derive an entity's distinct terms, in term order.
     pub(super) fn terms(&self, schema: &str, values: &[Key]) -> Vec<u64> {
         let mut out = Vec::new();
@@ -104,20 +134,18 @@ impl BlockerIndex {
         out.dedup();
         out
     }
+
+    /// Add entities under new IDs. A batch that fails leaves nothing behind.
     pub fn add_batch(&mut self, rows: &[Entity]) -> Result<()> {
-        let stage = self
-            .stage
-            .as_ref()
-            .ok_or_else(|| invalid("index already finalized"))?;
-        let tx = stage.db.begin_write()?;
+        if self.stage.is_none() {
+            return Err(invalid("index already finalized").into());
+        }
+        let mut postings = Vec::new();
+        let tx = self.db.begin_write()?;
         {
             let mut ids = tx.open_table(IDS)?;
-            let mut vocab = tx.open_table(TERMS)?;
             let mut docs = tx.open_table(DOCS)?;
-            let mut forward = tx.open_table(FORWARD)?;
-            let mut postings = tx.open_multimap_table(INVERT)?;
-            let mut term_count = vocab.len()?;
-            for (next, (id, schema, keys)) in (ids.len()?..).zip(rows) {
+            for (next, (id, schema, values)) in (ids.len()?..).zip(rows) {
                 let sid = *self
                     .schemas
                     .get(schema)
@@ -127,94 +155,80 @@ impl BlockerIndex {
                     return Err(invalid("duplicate entity ID").into());
                 }
                 docs.insert(doc, (id.as_str(), sid, 0.0))?;
-                let mut terms = BTreeSet::new();
-                for key in self.terms(schema, keys) {
-                    let found = vocab.get(key)?.map(|x| x.value());
-                    let term = match found {
-                        Some(t) => t,
-                        None => {
-                            let t = u32::try_from(term_count)?;
-                            term_count += 1;
-                            vocab.insert(key, t)?;
-                            t
-                        }
-                    };
-                    terms.insert(term);
-                }
-                for &term in &terms {
-                    postings.insert(term, doc)?;
-                }
-                forward.insert(doc, pack(terms.into_iter()).as_slice())?;
+                postings.extend(self.terms(schema, values).into_iter().map(|t| (t, doc)));
             }
         }
         tx.commit()?;
+        let stage = self.stage.as_mut().unwrap();
+        for posting in postings {
+            stage.push(posting)?;
+        }
         Ok(())
     }
+
+    /// Freeze the index. Posting lists are written in term order, then the
+    /// same postings are sorted back by document to write each forward
+    /// vector with the document frequencies the scores need.
     pub fn finalize(&mut self) -> Result<()> {
         let stage = self
             .stage
-            .as_ref()
+            .take()
             .ok_or_else(|| invalid("index already finalized"))?;
-        let read = stage.db.begin_read()?;
-        let docs = read.open_table(DOCS)?;
-        let terms = read.open_table(TERMS)?;
-        let postings = read.open_multimap_table(INVERT)?;
-        let forward = read.open_table(FORWARD)?;
-        let n = docs.len()?;
-        let mut weights = vec![Weight::default(); terms.len()? as usize];
+        let mut by_doc: Sorter<(u32, u64, u32)> = Sorter::new(&self.scratch, self.buffer);
+        let (mut terms, mut postings) = (0u64, 0u64);
         let tx = self.db.begin_write()?;
+        let n = tx.open_table(DOCS)?.len()?;
         {
-            let mut vocab = tx.open_table(TERMS)?;
             let mut lists = tx.open_table(POSTINGS)?;
-            let mut entity = tx.open_table(DOCS)?;
-            let mut lookup = tx.open_table(IDS)?;
-            let mut vectors = tx.open_table(FORWARD)?;
-            // Assign final IDs in term order, independently of input order.
-            for (rank, entry) in terms.iter()?.enumerate() {
-                let (key, old) = entry?;
-                let term = u32::try_from(rank)?;
-                let rows = postings.get(old.value())?;
-                let df = u32::try_from(rows.len())?;
-                let idf = (n as f64 / df as f64).ln();
-                weights[old.value() as usize] = Weight {
-                    df,
-                    idf,
-                    rank: term,
-                    category: category(key.value()),
-                };
-                vocab.insert(key.value(), term)?;
-                let mut bytes = Vec::with_capacity(df as usize * 4);
-                for doc in rows {
-                    bytes.extend(doc?.value().to_le_bytes());
+            let mut list: Vec<u32> = Vec::new();
+            let mut bytes = Vec::new();
+            let mut merged = stage.merge()?.peekable();
+            while let Some(posting) = merged.next() {
+                let (term, doc) = posting?;
+                list.push(doc);
+                if matches!(merged.peek(), Some(Ok((next, _))) if *next == term) {
+                    continue;
                 }
+                let df = u32::try_from(list.len())?;
+                bytes.clear();
+                bytes.extend(list.iter().flat_map(|doc| doc.to_le_bytes()));
                 lists.insert(term, bytes.as_slice())?;
-            }
-            for entry in docs.iter()? {
-                let (doc, value) = entry?;
-                let (id, sid, _) = value.value();
-                let doc = doc.value();
-                let raw = forward
-                    .get(doc)?
-                    .ok_or_else(|| invalid("missing staged record"))?;
-                let mut v: Vec<_> = unpack(raw.value()).map(|i| weights[i as usize]).collect();
-                v.sort_unstable_by_key(|w| w.rank);
-                let mass = v.iter().map(|w| w.idf).sum::<f64>();
-                entity.insert(doc, (id, sid, mass))?;
-                lookup.insert(id, doc)?;
-                vectors.insert(doc, pack(v.into_iter().map(|w| w.rank)).as_slice())?;
+                for doc in list.drain(..) {
+                    by_doc.push((doc, term, df))?;
+                }
+                terms += 1;
+                postings += u64::from(df);
             }
         }
-        let counts = [
-            ("entities", n),
-            ("terms", terms.len()?),
-            ("postings", postings.len()?),
-        ];
+        {
+            let mut docs = tx.open_table(DOCS)?;
+            let mut forward = tx.open_table(FORWARD)?;
+            let mut bytes = Vec::new();
+            let mut mass = 0.0;
+            let mut merged = by_doc.merge()?.peekable();
+            while let Some(entry) = merged.next() {
+                let (doc, term, df) = entry?;
+                bytes.extend(term.to_le_bytes());
+                bytes.extend(df.to_le_bytes());
+                mass += idf(n, df);
+                if matches!(merged.peek(), Some(Ok((next, _, _))) if *next == doc) {
+                    continue;
+                }
+                forward.insert(doc, bytes.as_slice())?;
+                let (id, sid) = {
+                    let row = docs.get(doc)?.ok_or_else(|| invalid("missing entity"))?;
+                    let (id, sid, _) = row.value();
+                    (id.to_owned(), sid)
+                };
+                docs.insert(doc, (id.as_str(), sid, mass))?;
+                bytes.clear();
+                mass = 0.0;
+            }
+        }
         tx.commit()?;
-        weights.sort_unstable_by_key(|w| w.rank);
-        self.stats.extend(counts);
-        self.weights = weights;
-        drop(read);
-        self.stage = None;
+        self.entities = n;
+        self.stats
+            .extend([("entities", n), ("terms", terms), ("postings", postings)]);
         Ok(())
     }
 
@@ -235,16 +249,102 @@ impl BlockerIndex {
     }
 }
 
+/// How much a shared term says: less the more documents carry it.
+pub(super) fn idf(entities: u64, df: u32) -> f64 {
+    (entities as f64 / f64::from(df)).ln()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::blocker::Kind;
+
     #[test]
     fn reject_existing_or_unfinished_index() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("bad.redb");
-        let index = BlockerIndex::create(&path, &[], Fields::new(), STAGE_CACHE)?;
-        assert!(BlockerIndex::create(&path, &[], Fields::new(), STAGE_CACHE).is_err());
+        let index = BlockerIndex::create(&path, &[], Fields::new(), 64 << 20, None)?;
+        assert!(BlockerIndex::create(&path, &[], Fields::new(), 64 << 20, None).is_err());
         assert!(index.stats().is_err());
+        Ok(())
+    }
+
+    type Tables = (
+        Vec<(String, u32)>,
+        Vec<(u32, String, u32, u64)>,
+        Vec<(u32, Vec<u8>)>,
+        Vec<(u64, Vec<u8>)>,
+    );
+
+    fn tables(index: &BlockerIndex) -> Result<Tables> {
+        let tx = index.db.begin_read()?;
+        let mut ids = Vec::new();
+        for row in tx.open_table(IDS)?.iter()? {
+            let (key, doc) = row?;
+            ids.push((key.value().to_owned(), doc.value()));
+        }
+        let mut docs = Vec::new();
+        for row in tx.open_table(DOCS)?.iter()? {
+            let (doc, value) = row?;
+            let (id, schema, mass) = value.value();
+            docs.push((doc.value(), id.to_owned(), schema, mass.to_bits()));
+        }
+        let mut forward = Vec::new();
+        for row in tx.open_table(FORWARD)?.iter()? {
+            let (doc, value) = row?;
+            forward.push((doc.value(), value.value().to_vec()));
+        }
+        let mut postings = Vec::new();
+        for row in tx.open_table(POSTINGS)?.iter()? {
+            let (term, value) = row?;
+            postings.push((term.value(), value.value().to_vec()));
+        }
+        Ok((ids, docs, forward, postings))
+    }
+
+    #[test]
+    fn index_does_not_depend_on_the_sort_buffer_or_the_batch_size() -> Result<()> {
+        let given = ["anna", "boris", "chen", "dalia", "emeka", "farid", "greta"];
+        let family = ["novak", "okafor", "petrov", "quispe", "rossi"];
+        let rows: Vec<Entity> = (0..300usize)
+            .map(|i| {
+                let name = format!("{} {}", given[i % 7], family[(i / 7) % 5]);
+                let born = format!("19{:02}-01-{:02}", i % 60, 1 + i % 28);
+                let values = vec![("name".into(), name), ("born".into(), born)];
+                (format!("e{i:03}"), "Person".into(), values)
+            })
+            .collect();
+        let props = [
+            ("name".to_owned(), Kind::Name),
+            ("born".to_owned(), Kind::Date),
+        ];
+        let fields = Fields::from([("Person".to_owned(), props.into())]);
+        let compat = [("Person".to_owned(), "Person".to_owned())];
+        let dir = tempfile::tempdir()?;
+        let mut built = Vec::new();
+        for (n, (buffer, batch)) in [
+            (SORT_BUFFER, 300),
+            (16 * 50, 300),
+            (16 * 50, 7),
+            (16 * 300, 1),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let path = dir.path().join(format!("{n}.redb"));
+            let mut index =
+                BlockerIndex::with_buffer(&path, &compat, fields.clone(), 64 << 20, buffer)?;
+            for batch in rows.chunks(batch) {
+                index.add_batch(batch)?;
+            }
+            index.finalize()?;
+            assert_eq!(index.stats()?["entities"], 300);
+            assert!(index.stats()?["postings"] > 2000);
+            built.push(tables(&index)?);
+        }
+        assert!(built.iter().all(|tables| *tables == built[0]));
+        // Nothing but the index is left on disk.
+        assert_eq!(std::fs::read_dir(dir.path())?.count(), 4);
         Ok(())
     }
 }

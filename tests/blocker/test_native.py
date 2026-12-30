@@ -15,8 +15,9 @@ KINDS = {"code": "identifier", "date": "date", "address": "address"}
 FIELDS = {"Person": KINDS, "Company": KINDS}
 
 
-def create(path: Path, *schemata: str) -> BlockerIndex:
-    return BlockerIndex.create(path, [(s, s) for s in schemata], FIELDS)
+def create(path: Path, *schemata: str, budget: int | None = None) -> BlockerIndex:
+    compatibility = [(s, s) for s in schemata]
+    return BlockerIndex.create(path, compatibility, FIELDS, posting_budget=budget)
 
 
 def test_native_retrieval(tmp_path: Path):
@@ -88,11 +89,51 @@ def test_native_ftm(tmp_path: Path):
     index.close()
 
 
+@pytest.mark.parametrize(
+    ("options", "found"),
+    [
+        (None, 3),
+        ({"posting_budget": 3}, 3),
+        ({"posting_budget": "3"}, 3),
+        ({"posting_budget": 2}, 0),
+        ({"max_bucket_size": 2}, 3),
+        ({"posting_budget": 0}, None),
+        ({"posting_budget": -5}, None),
+    ],
+)
+def test_posting_budget_option_bounds_the_lists_a_search_reads(
+    tmp_path: Path, options, found
+):
+    dataset = Dataset.make({"name": "test"})
+    people = [
+        StatementEntity.from_data(
+            dataset, {"schema": "Person", "id": key, "properties": {"name": [name]}}
+        )
+        for key, name in [
+            ("a", "Paul Example"),
+            ("b", "Paul Example"),
+            ("c", "Paul Example"),
+            ("d", "Hassan Javid"),
+            ("q", "Paul Example"),
+        ]
+    ]
+    view = Mock()
+    view.entities.return_value = people[:4]
+    with closing(Index(view, tmp_path, options=options)) as index:
+        if found is None:
+            with pytest.raises(ValueError, match="posting budget"):
+                index.build()
+            return
+        index.build()
+        ((_, matches),) = index.match_entities(people[4:])
+        assert len(matches) == found
+
+
 def test_retrieval_limits_and_one_sided_pairs(tmp_path):
     # The last two records both nominate the first 50, never one another.
     rows = [(f"a{i:02}", "Person", [("code", "tie")]) for i in range(52)]
-    rows.extend((f"b{i:03}", "Person", [("code", "common")]) for i in range(101))
-    with closing(create(tmp_path / "limits.redb", "Person")) as index:
+    rows.extend((f"b{i:03}", "Person", [("code", "common")]) for i in range(301))
+    with closing(create(tmp_path / "limits.redb", "Person", budget=300)) as index:
         index.add_batch(rows)
         index.finalize()
         ties, common = index.search_batch(

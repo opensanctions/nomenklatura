@@ -3,10 +3,11 @@ mod index;
 #[cfg(feature = "python")]
 pub(crate) mod python;
 mod ranking;
+mod runs;
 mod search;
 mod terms;
 
-pub use index::BlockerIndex;
+pub use index::{BlockerIndex, DEFAULT_POSTING_BUDGET};
 pub use terms::Kind;
 
 pub type Key = (String, String);

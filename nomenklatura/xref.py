@@ -1,5 +1,6 @@
 import logging
 from collections.abc import Callable
+from typing import Any
 from pathlib import Path
 
 from followthemoney import DS, SE, Schema
@@ -32,9 +33,14 @@ def xref(
     algorithm: type[ScoringAlgorithm] = DedupeAlgorithm,
     heuristic: Callable[[Resolver[SE], SE, SE, float], float | None] | None = None,
     config: ScoringConfig | None = None,
+    blocker_options: dict[str, Any] | None = None,
     user: str | None = None,
 ) -> None:
-    """Score a frozen queue against live entities and resolver decisions."""
+    """Score a frozen queue against live entities and resolver decisions.
+
+    `blocker_options` are passed to the blocking index; see
+    `nomenklatura.blocker.Index`.
+    """
     if limit <= 0 or limit_factor <= 0:
         return
     log.info(
@@ -51,7 +57,7 @@ def xref(
     session.checkpoint()
     linker = resolver.linker
     view = store.default_view(external=external)
-    index = Index(view, index_dir)
+    index = Index(view, index_dir, options=blocker_options)
     max_pairs = limit * limit_factor
     # Patience is measured over scored pairs, not raw blocker ranks: pairs
     # skipped as already-decided are nearly free to pass over, and in mature

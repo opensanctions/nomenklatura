@@ -18,14 +18,17 @@ impl PyBlockerIndex {
 #[pymethods]
 impl PyBlockerIndex {
     #[staticmethod]
-    #[pyo3(signature = (path, compatibility, fields, cache_mb=64))]
+    #[pyo3(signature=(path, compatibility, fields, cache_mb=64, posting_budget=None))]
     fn create(
         py: Python<'_>,
         path: PathBuf,
         compatibility: Vec<Key>,
         fields: HashMap<String, HashMap<String, String>>,
         cache_mb: usize,
+        posting_budget: Option<i64>,
     ) -> PyResult<Self> {
+        // Zero stands in for any value below one, which the index rejects.
+        let budget = posting_budget.map(|b| usize::try_from(b).unwrap_or(0));
         let mut kinds = Fields::new();
         for (schema, props) in fields {
             let kinds = kinds.entry(schema).or_default();
@@ -35,7 +38,7 @@ impl PyBlockerIndex {
                 kinds.insert(prop, kind);
             }
         }
-        py.detach(|| BlockerIndex::create(&path, &compatibility, kinds, cache_mb << 20))
+        py.detach(|| BlockerIndex::create(&path, &compatibility, kinds, cache_mb << 20, budget))
             .map(|i| Self(Some(i)))
             .map_err(index_error)
     }
