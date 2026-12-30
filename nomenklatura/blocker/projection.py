@@ -52,14 +52,16 @@ class XrefProjection:
         self,
         view: RedbView[DS, SE],
         consume: Callable[[list[ProjectedRow]], None],
+        schemata: set[str] | None = None,
     ) -> None:
+        """Feed the view's clusters to `consume`, of the given schemata only."""
         linker = view.store.linker
         view.store.index._project(
             linker._index,
             isinstance(linker, LiveLinker),
             view.external,
             view._scope,
-            set(self.fields),
+            set(self.fields) if schemata is None else schemata,
             {s.name: sorted(s.names) for s in model.schemata.values()},
             {p for props in self.fields.values() for p in props},
             consume,

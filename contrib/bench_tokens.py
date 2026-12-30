@@ -129,7 +129,7 @@ def worker(args):
             ids.update(entity_id.encode() + b"\0")
     print(args.variant, stats, dict(times), flush=True)
     t, c = phase("rank")
-    queue = index._queue(125000)
+    queue = index._queue(125000, linker, False)
     iterator = index._resolve(queue)
     times["rank"] = time.perf_counter() - t
     times["rank_cpu"] = time.process_time() - c

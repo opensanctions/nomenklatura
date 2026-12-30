@@ -151,10 +151,10 @@ def test_xref_live_decisions(tmp_path, db_session, resolver, monkeypatch):
             assert view.store.linker is resolver.linker
             assert not resolver.linker.check_candidate("a", "c")
 
-        def build(self):
+        def _build(self, range, exclude):
             pass
 
-        def _queue(self, max_pairs):
+        def _queue(self, max_pairs, graph, skip_qids):
             return PairQueue([("a", "b", 1.0), ("b", "c", 1.0), ("b", "d", 1.0)])
 
     monkeypatch.setattr("nomenklatura.xref.Index", FrozenIndex)

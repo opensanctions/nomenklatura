@@ -35,6 +35,16 @@ The redb index used by xref and local enrichment has its own setting:
 
 Each entity's shortlist is found by reading the posting lists of its rarest terms first, until a budget of postings is used: a term whose list no longer fits in what is left ends the search. The budget is 150 unless the `posting_budget` option of the index says otherwise (`xref` takes it in `blocker_options`). It is the main lever on runtime; a larger budget reaches candidates that only share more common terms. A term is rarer the fewer entities carry it; for an entity that is not itself in the index, as in enrichment, that count is the length of the term's list. The entities found are scored on all the terms they share with the query, and the best 50 of compatible schema are kept. Cross-referencing combines the shortlists of all entities into one queue of the best pairs.
 
+For that queue, a pair that could not become a suggestion is dropped before it is scored, so it takes no place in a shortlist or in the queue:
+
+- pairs the linker has already merged or judged, as of the moment the queue is chosen;
+- pairs in which neither entity is of the `range` schema, when xref is given one;
+- pairs of two Wikidata items, when the caller asks for it, as `xref` does.
+
+Entities of the schemata passed to xref as `exclude_schemata`, and of schemata that descend from them, are not indexed at all, so they appear in no pair. Some schemata, such as Address, consist of short near-identical records that would otherwise crowd the queue.
+
+Decisions made while the queue is being consumed are checked again when each pair is read. Shortlists for enrichment apply none of these.
+
 ## Interface
 
 ::: nomenklatura.blocker.Index

@@ -11,8 +11,13 @@ use std::path::{Path, PathBuf};
 type Counters = HashMap<&'static str, u64>;
 
 pub(super) const IDS: TableDefinition<&str, u32> = TableDefinition::new("ids");
-/// Entity ID, schema and the summed idf of the document's terms.
-pub(super) const DOCS: TableDefinition<u32, (&str, u32, f64)> = TableDefinition::new("docs");
+/// Entity ID, schema, flags and the summed idf of the document's terms.
+pub(super) type Doc = (&'static str, u32, u8, f64);
+pub(super) const DOCS: TableDefinition<u32, Doc> = TableDefinition::new("docs");
+/// The entity ID is a Wikidata item.
+pub(super) const QID: u8 = 1;
+/// The entity's schema is one that suggested pairs must involve.
+pub(super) const IN_RANGE: u8 = 2;
 /// A document's terms in term order, each with its document frequency.
 pub(super) const FORWARD: TableDefinition<u32, &[u8]> = TableDefinition::new("forward");
 /// The documents that carry a term, in document order.
@@ -52,6 +57,8 @@ pub struct BlockerIndex {
     pub(super) schemas: HashMap<String, u32>,
     fields: Fields,
     pub(super) compatible: HashSet<(u32, u32)>,
+    /// Schemas of which a pair needs at least one; any pair if not given.
+    range: Option<HashSet<u32>>,
     /// Postings a query may read, rarest terms first. A term whose list
     /// does not fit in what is left ends the search.
     pub(super) budget: usize,
@@ -62,14 +69,17 @@ pub struct BlockerIndex {
 impl BlockerIndex {
     /// Start an index at `path`, which must not exist. `compat` lists the
     /// schema pairs that may match and `fields` selects the properties read.
-    /// `budget` is the number of postings each search may read, the main
-    /// lever on its cost and its recall. `cache` is the index's page cache
-    /// in bytes, for the build and the searches that follow it.
+    /// With a `range`, cross-referencing only pairs entities of which at
+    /// least one has a schema in it. `budget` is the number of postings
+    /// each search may read, the main lever on its cost and its recall.
+    /// `cache` is the index's page cache in bytes, for the build and the
+    /// searches that follow it.
     pub fn create(
         path: &Path,
         compat: &[Key],
         fields: Fields,
         cache: usize,
+        range: Option<&[String]>,
         budget: Option<usize>,
     ) -> Result<Self> {
         let budget = budget.unwrap_or(DEFAULT_POSTING_BUDGET);
@@ -78,6 +88,10 @@ impl BlockerIndex {
         }
         let mut index = Self::with_buffer(path, compat, fields, cache, SORT_BUFFER)?;
         index.budget = budget;
+        index.range = range.map(|names| {
+            let known = names.iter().filter_map(|s| index.schemas.get(s));
+            known.copied().collect()
+        });
         Ok(index)
     }
 
@@ -114,6 +128,7 @@ impl BlockerIndex {
             schemas,
             fields,
             compatible,
+            range: None,
             budget: DEFAULT_POSTING_BUDGET,
             entities: 0,
             stats: Counters::new(),
@@ -154,7 +169,14 @@ impl BlockerIndex {
                 if ids.insert(id.as_str(), doc)?.is_some() {
                     return Err(invalid("duplicate entity ID").into());
                 }
-                docs.insert(doc, (id.as_str(), sid, 0.0))?;
+                let mut flags = 0;
+                if is_qid(id) {
+                    flags |= QID;
+                }
+                if self.range.as_ref().is_none_or(|range| range.contains(&sid)) {
+                    flags |= IN_RANGE;
+                }
+                docs.insert(doc, (id.as_str(), sid, flags, 0.0))?;
                 postings.extend(self.terms(schema, values).into_iter().map(|t| (t, doc)));
             }
         }
@@ -215,12 +237,12 @@ impl BlockerIndex {
                     continue;
                 }
                 forward.insert(doc, bytes.as_slice())?;
-                let (id, sid) = {
+                let (id, sid, flags) = {
                     let row = docs.get(doc)?.ok_or_else(|| invalid("missing entity"))?;
-                    let (id, sid, _) = row.value();
-                    (id.to_owned(), sid)
+                    let (id, sid, flags, _) = row.value();
+                    (id.to_owned(), sid, flags)
                 };
-                docs.insert(doc, (id.as_str(), sid, mass))?;
+                docs.insert(doc, (id.as_str(), sid, flags, mass))?;
                 bytes.clear();
                 mass = 0.0;
             }
@@ -249,6 +271,12 @@ impl BlockerIndex {
     }
 }
 
+/// Tell a Wikidata item by its ID, as `rigour.ids.wikidata.is_qid` does.
+fn is_qid(id: &str) -> bool {
+    id.strip_prefix('Q')
+        .is_some_and(|digits| !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()))
+}
+
 /// How much a shared term says: less the more documents carry it.
 pub(super) fn idf(entities: u64, df: u32) -> f64 {
     (entities as f64 / f64::from(df)).ln()
@@ -263,15 +291,15 @@ mod tests {
     fn reject_existing_or_unfinished_index() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("bad.redb");
-        let index = BlockerIndex::create(&path, &[], Fields::new(), 64 << 20, None)?;
-        assert!(BlockerIndex::create(&path, &[], Fields::new(), 64 << 20, None).is_err());
+        let index = BlockerIndex::create(&path, &[], Fields::new(), 64 << 20, None, None)?;
+        assert!(BlockerIndex::create(&path, &[], Fields::new(), 64 << 20, None, None).is_err());
         assert!(index.stats().is_err());
         Ok(())
     }
 
     type Tables = (
         Vec<(String, u32)>,
-        Vec<(u32, String, u32, u64)>,
+        Vec<(u32, String, u32, u8, u64)>,
         Vec<(u32, Vec<u8>)>,
         Vec<(u64, Vec<u8>)>,
     );
@@ -286,8 +314,8 @@ mod tests {
         let mut docs = Vec::new();
         for row in tx.open_table(DOCS)?.iter()? {
             let (doc, value) = row?;
-            let (id, schema, mass) = value.value();
-            docs.push((doc.value(), id.to_owned(), schema, mass.to_bits()));
+            let (id, schema, flags, mass) = value.value();
+            docs.push((doc.value(), id.to_owned(), schema, flags, mass.to_bits()));
         }
         let mut forward = Vec::new();
         for row in tx.open_table(FORWARD)?.iter()? {

@@ -6,8 +6,9 @@ from unittest.mock import Mock
 import pytest
 from followthemoney import Dataset, StatementEntity
 
-from nomenklatura._core import BlockerIndex
+from nomenklatura._core import BlockerIndex, PairQueue
 from nomenklatura.blocker.index import Index
+from nomenklatura.resolver import Linker
 
 # One term per value: a code of three or more characters, a full day, or an
 # address word.
@@ -18,6 +19,10 @@ FIELDS = {"Person": KINDS, "Company": KINDS}
 def create(path: Path, *schemata: str, budget: int | None = None) -> BlockerIndex:
     compatibility = [(s, s) for s in schemata]
     return BlockerIndex.create(path, compatibility, FIELDS, posting_budget=budget)
+
+
+def queue(index: BlockerIndex, max_pairs: int) -> PairQueue:
+    return index.queue(max_pairs, Linker()._index, False)
 
 
 def test_native_retrieval(tmp_path: Path):
@@ -34,7 +39,7 @@ def test_native_retrieval(tmp_path: Path):
         idx.finalize()
         assert idx.ids(0, 2) == [r[0] for r in order[:2]]
         score = pytest.approx(log(2) * (1 / 3) ** 0.125)
-        assert list(idx.queue(1)) == [("z", "a", score)]
+        assert list(queue(idx, 1)) == [("z", "a", score)]
         assert idx.search_batch(rows[:3]) == [[("a", score)], [("z", score)], []]
         assert idx.search_batch(
             [("x", "Person", []), ("q", "Company", [("code", "rare")])]
@@ -144,7 +149,7 @@ def test_retrieval_limits_and_one_sided_pairs(tmp_path):
         )
         assert [key for key, _ in ties] == [key for key, _, _ in rows[:50]]
         assert common == []
-        pairs = {(a, b) for a, b, _ in index.queue(2000)}
+        pairs = {(a, b) for a, b, _ in queue(index, 2000)}
         assert ("a51", "a00") in pairs
         assert ("a51", "a50") not in pairs
         assert len(pairs) == 52 * 51 // 2 - 1
@@ -163,7 +168,7 @@ def test_top_pairs_bounded_union(tmp_path: Path):
             score = pytest.approx(log(4 / 3))
             expected = [("b", "a", score), ("c", "a", score), ("c", "b", score)]
             for k in (0, 1, 2, 3, 10):
-                assert list(index.queue(k)) == expected[:k]
+                assert list(queue(index, k)) == expected[:k]
         finally:
             index.close()
 
@@ -194,7 +199,7 @@ def test_ranking_arithmetic(tmp_path):
             for row in order:
                 idx.add_batch([row])
             idx.finalize()
-            before = list(idx.queue(20))
+            before = list(queue(idx, 20))
             assert len(before) == 6
             assert before[0] == ("b", "a", pytest.approx(expected))
             if i == 0:
@@ -222,6 +227,6 @@ def test_rank_before_truncation(tmp_path):
             ]
         )
         idx.finalize()
-        assert next(idx.queue(1))[:2] == ("d", "c")
+        assert next(queue(idx, 1))[:2] == ("d", "c")
     finally:
         idx.close()

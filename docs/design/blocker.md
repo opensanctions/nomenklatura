@@ -136,7 +136,6 @@ Recall is currently given up in these places, each for a resource reason:
 | Frequent terms do not retrieve | pairs that share only common terms, such as a common name and a birth date | the join over long posting lists |
 | Shortlist cap per entity | counterparts beyond the cap for an entity with many plausible ones | memory and matcher calls per entity |
 | Queue cap per run | everything ranked below the cap, until a later run | holding and scoring an unbounded queue |
-| Queue chosen without judgements | undecided pairs displaced by decided ones that rank higher | consulting the linker during selection |
 
 ## Resources
 

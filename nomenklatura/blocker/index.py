@@ -9,13 +9,13 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import TYPE_CHECKING, Any, Generic, TypeVar
 
-from followthemoney import DS, SE, StatementEntity, model
+from followthemoney import DS, SE, Schema, StatementEntity, model
 from rigour.reset import reset_caches
 
 from nomenklatura import settings
 from nomenklatura._core import BlockerIndex, PairQueue
 from nomenklatura.blocker.projection import XrefProjection
-from nomenklatura.resolver import Identifier, LiveLinker
+from nomenklatura.resolver import Identifier, Linker, LiveLinker
 from nomenklatura.store.base import View
 from nomenklatura.store.redb import RedbView
 
@@ -38,9 +38,12 @@ def rows(
     """Reduce entities to the property values the blocker derives terms from."""
     for entity in entities:
         if entity.id is not None and entity.schema.matchable:
-            props = fields[entity.schema.name]
-            values = [(p.name, v) for p, v in entity.itervalues() if p.name in props]
-            yield entity.id, entity.schema.name, values
+            props = fields.get(entity.schema.name)
+            if props is not None:
+                values = [
+                    (p.name, v) for p, v in entity.itervalues() if p.name in props
+                ]
+                yield entity.id, entity.schema.name, values
 
 
 class Index(Generic[DS, SE]):
@@ -79,25 +82,39 @@ class Index(Generic[DS, SE]):
         return self._index
 
     @contextmanager
-    def _writer(self) -> Iterator[BlockerIndex]:
+    def _writer(
+        self, range: Schema | None, exclude: Iterable[Schema] | None
+    ) -> Iterator[tuple[BlockerIndex, list[Schema]]]:
         if self._work is not None:
             raise RuntimeError("Index already built")
-        schemata = list(model.matchable_schemata())
+        excluded = list(exclude or ())
+        schemata = [
+            s
+            for s in model.matchable_schemata()
+            if not any(s.is_a(e) for e in excluded)
+        ]
         compatibility = [
-            (s.name, t.name) for s in schemata for t in s.matchable_schemata
+            (s.name, t.name)
+            for s in schemata
+            for t in s.matchable_schemata
+            if t in schemata
         ]
         self.path.mkdir(exist_ok=True, parents=True)
         self._work = TemporaryDirectory(dir=self.path)
         try:
             path = Path(self._work.name) / "blocker.redb"
+            within = None
+            if range is not None:
+                within = [s.name for s in schemata if s.is_a(range)]
             self._index = BlockerIndex.create(
                 path,
                 compatibility,
                 self._projection.fields,
                 self.cache_mb,
+                within,
                 self.posting_budget,
             )
-            yield self._index
+            yield self._index, schemata
             self._index.finalize()
         except BaseException:
             self.close()
@@ -105,36 +122,62 @@ class Index(Generic[DS, SE]):
 
     def build(self) -> None:
         """Index every matchable entity of the view, from assembled entities."""
-        with self._writer() as writer:
-            schemata = list(model.matchable_schemata())
+        self._build(None, None)
+
+    def _build(self, range: Schema | None, exclude: Iterable[Schema] | None) -> None:
+        with self._writer(range, exclude) as (writer, schemata):
+            names = {s.name for s in schemata}
+            fields = {
+                s: props for s, props in self._projection.fields.items() if s in names
+            }
             entities = self.view.entities(include_schemata=schemata)
-            for batch in batched(rows(entities, self._projection.fields), 5000):
+            for batch in batched(rows(entities, fields), 5000):
                 writer.add_batch(list(batch))
 
-    def _build_xref(self) -> None:
-        """Index the view from projected values where the store offers them."""
+    def _build_xref(
+        self,
+        range: Schema | None = None,
+        exclude_schemata: Iterable[Schema] | None = None,
+    ) -> None:
+        """Index the view from projected values where the store offers them.
+
+        Entities of an excluded schema, or of one that descends from it, are
+        not indexed at all. With a range, the queue only holds pairs of the
+        remaining entities in which at least one is of that schema.
+        """
         view = self.view
         if not isinstance(view, RedbView):
-            self.build()
+            self._build(range, exclude_schemata)
             return
-        with self._writer() as writer:
-            self._projection.scan(view, writer.add_batch)
+        with self._writer(range, exclude_schemata) as (writer, schemata):
+            names = {s.name for s in schemata}
+            self._projection.scan(view, writer.add_batch, names)
 
     def stats(self) -> dict[str, int]:
         return self._reader.stats()
 
-    def _queue(self, max_pairs: int) -> PairQueue:
+    def _queue(self, max_pairs: int, graph: Linker[SE], skip_qids: bool) -> PairQueue:
         try:
-            return self._reader.queue(max_pairs)
+            live = isinstance(graph, LiveLinker)
+            return self._reader.queue(max_pairs, graph._index, live, skip_qids)
         finally:
             self.close()
             reset_caches()
 
     def pairs(
-        self, max_pairs: int, *, linker: LiveLinker[SE] | None = None
+        self,
+        max_pairs: int,
+        *,
+        linker: LiveLinker[SE] | None = None,
+        skip_qids: bool = False,
     ) -> Iterator[tuple[SE, SE, float]]:
-        """Read from the current graph at each yield, in frozen blocker order."""
-        queue = self._queue(max_pairs)
+        """Read from the current graph at each yield, in frozen blocker order.
+
+        Pairs the graph has already merged or judged are left out of the
+        queue, and with `skip_qids` so are pairs of two Wikidata items.
+        """
+        graph = linker if linker is not None else self.view.store.linker
+        queue = self._queue(max_pairs, graph, skip_qids)
         yield from self._resolve(queue, linker)
 
     def _resolve(

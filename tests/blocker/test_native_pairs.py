@@ -8,6 +8,7 @@ from nomenklatura._core import BlockerIndex, PairQueue
 from nomenklatura.blocker import Index
 from nomenklatura.blocker.projection import XrefProjection
 from nomenklatura.resolver import Linker
+from nomenklatura.store import SimpleMemoryStore
 from nomenklatura.store.redb import RedbStore
 from tests.store.util import build
 
@@ -97,8 +98,8 @@ def test_projection_interruption(tmp_path, resolver, monkeypatch):
     def interrupted(batch):
         raise RuntimeError("interrupted")
 
-    def broken(self, view, consume):
-        scan(self, view, interrupted)
+    def broken(self, view, consume, schemata):
+        scan(self, view, interrupted, schemata)
 
     with closing(RedbStore(ds, resolver.linker, path)) as store:
         index = Index(store.default_view(), work)
@@ -195,32 +196,71 @@ def test_same_queue_live_and_snapshot(tmp_path, resolver):
     assert actual == pairs(Linker(), resolver.linker)
 
 
-def test_qids_are_consumer_policy(tmp_path, resolver, db_session):
-    from nomenklatura.xref import xref
+PEOPLE = [{"Q12345", "Q98765"}, {"a", "b"}]
+FIRMS = [{"c1", "c2"}, {"o1", "o2"}]
 
+
+@pytest.mark.parametrize("native", [True, False], ids=["projected", "assembled"])
+@pytest.mark.parametrize(
+    ("exclude", "options", "judged", "expected"),
+    [
+        (None, {}, None, PEOPLE + FIRMS),
+        (None, {"skip_qids": True}, None, [{"a", "b"}, *FIRMS]),
+        (None, {}, ("a", "b"), [{"Q12345", "Q98765"}, *FIRMS]),
+        (None, {}, ("Q98765", "Q12345"), [{"a", "b"}, *FIRMS]),
+        ([], {}, None, PEOPLE + FIRMS),
+        (["Organization"], {}, None, PEOPLE),
+        (["Company"], {}, None, [*PEOPLE, {"o1", "o2"}]),
+        (["Person", "Organization"], {}, None, []),
+    ],
+    ids=[
+        "all",
+        "no pairs of QIDs on request",
+        "no judged pair",
+        "no judged QIDs",
+        "nothing excluded",
+        "no excluded schema or its descendants",
+        "no excluded schema but its ancestors",
+        "several excluded schemata",
+    ],
+)
+def test_pairs_leave_out_what_cannot_be_suggested(
+    tmp_path, resolver, native, exclude, options, judged, expected
+):
     ds = Dataset.make({"name": "alpha"})
-    path = tmp_path / "qids.redb"
-    build(
-        path,
-        [
-            Statement(k, "name", "Person", v, "alpha")
-            for k, v in [
-                ("Q12345", "Alpha Beta"),
-                ("Q98765", "Alpha Beta"),
-                ("other", "Gamma"),
-            ]
-        ],
-    )
-    with closing(RedbStore(ds, resolver.linker, path)) as store:
+    statements = [
+        Statement(key, "name", schema, name, "alpha")
+        for key, schema, name in [
+            ("Q12345", "Person", "Alpha Beta"),
+            ("Q98765", "Person", "Alpha Beta"),
+            ("a", "Person", "Gamma Delta"),
+            ("b", "Person", "Gamma Delta"),
+            ("other", "Person", "Epsilon"),
+            ("c1", "Company", "Zeta Eta"),
+            ("c2", "Company", "Zeta Eta"),
+            ("o1", "Organization", "Theta Iota"),
+            ("o2", "Organization", "Theta Iota"),
+        ]
+    ]
+    if judged is not None:
+        resolver.decide(*judged, Judgement.NEGATIVE)
+    if native:
+        path = tmp_path / "source.redb"
+        build(path, statements)
+        store = RedbStore(ds, resolver.linker, path)
+    else:
+        store = SimpleMemoryStore(ds, resolver.linker)
+        with store.writer() as writer:
+            for statement in statements:
+                writer.add_statement(statement)
+    with closing(store):
         index = Index(store.default_view(), tmp_path / "work")
-        index.build()
-        it = index.pairs(10)
-        a, b, _ = next(it)
-        assert {a.id, b.id} == {"Q12345", "Q98765"}
-        it.close()
+        schemata = None if exclude is None else [model.get(s) for s in exclude]
+        index._build_xref(exclude_schemata=schemata)
+        found = [{a.id, b.id} for a, b, _ in index.pairs(10, **options)]
+        assert sorted(found, key=sorted) == expected
+        assert index.consumed == len(expected)
         assert not list((tmp_path / "work").iterdir())
-        xref(resolver, db_session, store, tmp_path / "work", min_threshold=0)
-        assert list(resolver.get_candidates()) == []
 
 
 def test_queue_survives_index_close(tmp_path):
@@ -236,6 +276,6 @@ def test_queue_survives_index_close(tmp_path):
             for start in range(0, len(rows), size):
                 index.add_batch(rows[start : start + size])
             index.finalize()
-            queue = index.queue(3)
+            queue = index.queue(3, Linker()._index, False)
         results.append(list(queue))
     assert len(results[0]) == 3 and results[0] == results[1]

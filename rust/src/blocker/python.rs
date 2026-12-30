@@ -1,5 +1,7 @@
 use super::{BlockerIndex, Entity, Fields, Key, Kind, Matches};
+use crate::linker::python::ClusterIndex;
 use crate::python::index_error;
+use crate::store::Selection;
 use crate::xref::python::PyPairQueue;
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
@@ -18,13 +20,14 @@ impl PyBlockerIndex {
 #[pymethods]
 impl PyBlockerIndex {
     #[staticmethod]
-    #[pyo3(signature=(path, compatibility, fields, cache_mb=64, posting_budget=None))]
+    #[pyo3(signature=(path, compatibility, fields, cache_mb=64, range=None, posting_budget=None))]
     fn create(
         py: Python<'_>,
         path: PathBuf,
         compatibility: Vec<Key>,
         fields: HashMap<String, HashMap<String, String>>,
         cache_mb: usize,
+        range: Option<Vec<String>>,
         posting_budget: Option<i64>,
     ) -> PyResult<Self> {
         // Zero stands in for any value below one, which the index rejects.
@@ -38,9 +41,18 @@ impl PyBlockerIndex {
                 kinds.insert(prop, kind);
             }
         }
-        py.detach(|| BlockerIndex::create(&path, &compatibility, kinds, cache_mb << 20, budget))
-            .map(|i| Self(Some(i)))
-            .map_err(index_error)
+        py.detach(|| {
+            BlockerIndex::create(
+                &path,
+                &compatibility,
+                kinds,
+                cache_mb << 20,
+                range.as_deref(),
+                budget,
+            )
+        })
+        .map(|i| Self(Some(i)))
+        .map_err(index_error)
     }
     fn add_batch(&mut self, py: Python<'_>, rows: Vec<Entity>) -> PyResult<()> {
         let i = self.inner()?;
@@ -62,10 +74,29 @@ impl PyBlockerIndex {
         py.detach(|| index.search_batch(&subjects))
             .map_err(index_error)
     }
-    fn queue(&mut self, py: Python<'_>, max_pairs: usize) -> PyResult<PyPairQueue> {
+    #[pyo3(signature=(max_pairs, linker, live, skip_qids=false))]
+    fn queue(
+        &mut self,
+        py: Python<'_>,
+        max_pairs: usize,
+        linker: &ClusterIndex,
+        live: bool,
+        skip_qids: bool,
+    ) -> PyResult<PyPairQueue> {
         let index = self.inner()?;
+        let pool = linker.pool.try_borrow(py)?;
+        // Only the linker's state is consulted; the view's filters were
+        // applied when the index was built.
+        let selection = Selection {
+            pool: &pool.0,
+            clusters: &linker.clusters,
+            live,
+            datasets: None,
+            external: true,
+        };
+        let decisions = &linker.decisions;
         let pairs = py
-            .detach(|| index.top_pairs(max_pairs))
+            .detach(|| index.top_pairs(max_pairs, &selection, decisions, skip_qids))
             .map_err(index_error)?;
         Ok(PyPairQueue::new(pairs))
     }

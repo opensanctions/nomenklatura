@@ -141,8 +141,8 @@ the index before scoring, checks each pair against live resolver decisions
 and stops after `limit` suggestions. For internal deduplication,
 `index.pairs(max_pairs)` now yields `(left_entity, right_entity, retrieval_score)`.
 The iterator reads each pair against the current graph so merges between
-yields are visible. The raw queue budget includes pairs skipped because
-of existing judgements.
+yields are visible. Pairs that already have a judgement when the queue is
+chosen take no place in it.
 
 The index derives its terms from property values in native code: names,
 identifiers, phone numbers, email addresses, URLs, full dates and addresses.

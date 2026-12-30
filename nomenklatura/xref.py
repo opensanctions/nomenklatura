@@ -1,5 +1,5 @@
 import logging
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from typing import Any
 from pathlib import Path
 
@@ -35,11 +35,15 @@ def xref(
     config: ScoringConfig | None = None,
     blocker_options: dict[str, Any] | None = None,
     user: str | None = None,
+    exclude_schemata: Iterable[Schema] | None = None,
 ) -> None:
     """Score a frozen queue against live entities and resolver decisions.
 
-    `blocker_options` are passed to the blocking index; see
-    `nomenklatura.blocker.Index`.
+    Use `exclude_schemata` to keep entities of those schemata and their
+    descendants out of the run altogether. Some schemata, such as Address,
+    consist of short near-identical records that crowd the pair queue and
+    that a caller may not want suggested. `blocker_options` are passed to
+    the blocking index; see `nomenklatura.blocker.Index`.
     """
     if limit <= 0 or limit_factor <= 0:
         return
@@ -79,8 +83,8 @@ def xref(
         )
 
     try:
-        index._build_xref()
-        for left, right, _ in index.pairs(max_pairs, linker=linker):
+        index._build_xref(range, exclude_schemata)
+        for left, right, _ in index.pairs(max_pairs, linker=linker, skip_qids=True):
             if index.consumed // 1000 > idx // 1000:
                 report(index.consumed)
             idx = index.consumed
