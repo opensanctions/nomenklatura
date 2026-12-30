@@ -315,9 +315,9 @@ impl EntityIndex {
         Ok(None)
     }
 
-    /// Read one page of a scan as (canonical ID, statements) and the block
-    /// to continue from, if any. With `schemata`, only clusters holding a
-    /// statement of one of them are returned.
+    /// Read one page of a scan as (canonical ID, visible statements) and the
+    /// block to continue from, if any. With `schemata`, only clusters holding
+    /// a statement of one of them are returned.
     pub fn scan(
         &self,
         start: u32,
@@ -329,7 +329,11 @@ impl EntityIndex {
         let mut count = 0;
         let next = self.walk(&tx, start, schemata, selection, |tables, key, blocks| {
             let group = self.group(tables, selection, blocks, &mut count)?;
-            page.push((key.to_owned(), group));
+            // A cluster with nothing visible is absent from the view, and a
+            // long run of them must not grow the page.
+            if !group.is_empty() {
+                page.push((key.to_owned(), group));
+            }
             Ok(count < PAGE)
         })?;
         Ok((page, next))

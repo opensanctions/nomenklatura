@@ -185,11 +185,11 @@ fn store_built_without_externals_holds_none() -> Result<()> {
 }
 
 #[test]
-fn scan_returns_each_cluster_once_under_its_canonical_id() -> Result<()> {
+fn scan_returns_each_visible_cluster_once_under_its_canonical_id() -> Result<()> {
     let mut store = Fixture::new(&[("alpha", ALPHA), ("beta", BETA)], true)?;
-    assert_eq!(store.scanned(None, None), ["a", "o", "p", "b", "x"]);
+    assert_eq!(store.scanned(None, None), ["a", "o", "p", "b"]);
     let beta = store.index.scope(&["beta".to_owned()]);
-    assert_eq!(store.scanned(None, Some(&beta)), ["b", "a", "x"]);
+    assert_eq!(store.scanned(None, Some(&beta)), ["b", "a"]);
     store.merge("p", "b");
     store.merge("p", "x");
     assert_eq!(store.scanned(None, None), ["a", "o", "x"]);
@@ -203,11 +203,11 @@ fn schema_scan_returns_clusters_holding_a_listed_schema_once() -> Result<()> {
     assert_eq!(store.scanned(Some(&["Company"]), None), ["a", "b"]);
     assert_eq!(store.scanned(Some(&["Organization"]), None), ["a"]);
     let listed = ["Person", "Organization", "Company", "Person", "Unknown"];
-    assert_eq!(store.scanned(Some(&listed), None), ["a", "p", "b", "x"]);
+    assert_eq!(store.scanned(Some(&listed), None), ["a", "p", "b"]);
     store.merge("p", "a");
     assert_eq!(
         store.scanned(Some(&["Organization", "Person"]), None),
-        ["p", "x"]
+        ["p"]
     );
     assert_eq!(store.scanned(Some(&[]), None), Vec::<String>::new());
     Ok(())
