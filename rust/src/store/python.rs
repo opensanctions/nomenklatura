@@ -1,5 +1,5 @@
-use super::{EntityIndex, Group, Projection, Row, Selection};
-use crate::linker::python::{ClusterIndex, Pool};
+use super::{EntityIndex, Group, Page, Projection, Selection};
+use crate::linker::python::ClusterIndex;
 use crate::python::index_error;
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
@@ -9,23 +9,9 @@ use std::path::PathBuf;
 #[pyclass(name = "EntityIndex", module = "nomenklatura._core")]
 pub(crate) struct PyEntityIndex {
     index: Option<EntityIndex>,
-    pool: Py<Pool>,
 }
 
 impl PyEntityIndex {
-    pub(crate) fn shared_pool<'py>(
-        &'py self,
-        py: Python<'py>,
-        linker: &ClusterIndex,
-    ) -> PyResult<PyRef<'py, Pool>> {
-        if !self.pool.is(&linker.pool) {
-            return Err(PyValueError::new_err(
-                "linker and store must share an identifier pool",
-            ));
-        }
-        Ok(self.pool.try_borrow(py)?)
-    }
-
     pub(crate) fn inner(&self) -> PyResult<&EntityIndex> {
         self.index
             .as_ref()
@@ -36,61 +22,28 @@ impl PyEntityIndex {
 #[pymethods]
 impl PyEntityIndex {
     #[staticmethod]
-    #[pyo3(signature=(path,pool=None))]
-    fn create(py: Python<'_>, path: PathBuf, pool: Option<Py<Pool>>) -> PyResult<Self> {
-        let pool = match pool {
-            Some(p) => p,
-            None => Py::new(py, Pool::default())?,
-        };
-        let index = py
-            .detach(|| EntityIndex::create(&path))
-            .map_err(index_error)?;
-        Ok(Self {
-            pool,
-            index: Some(index),
-        })
-    }
-
-    #[staticmethod]
-    #[pyo3(signature=(path,pool=None))]
-    fn open(py: Python<'_>, path: PathBuf, pool: Option<Py<Pool>>) -> PyResult<Self> {
-        let pool = match pool {
-            Some(p) => p,
-            None => Py::new(py, Pool::default())?,
-        };
-        let index = {
-            let mut handle = pool.try_borrow_mut(py)?;
-            let ids = &mut handle.0;
-            py.detach(|| EntityIndex::open(&path, ids))
-                .map_err(index_error)?
-        };
-        Ok(Self {
-            pool,
-            index: Some(index),
-        })
-    }
-
-    fn add_batch(&mut self, py: Python<'_>, records: Vec<(String, Vec<Row>)>) -> PyResult<()> {
-        let pool = self.pool.clone_ref(py);
-        let mut handle = pool.try_borrow_mut(py)?;
-        let ids = &mut handle.0;
-        let db = self
-            .index
-            .as_mut()
-            .ok_or_else(|| PyValueError::new_err("EntityIndex is closed"))?;
-        py.detach(|| db.add_batch(ids, &records))
+    fn build(
+        py: Python<'_>,
+        path: PathBuf,
+        files: Vec<(String, PathBuf)>,
+        references: Vec<(String, String)>,
+        external: bool,
+    ) -> PyResult<u64> {
+        py.detach(|| super::build(&path, &files, &references, external))
             .map_err(index_error)
     }
 
-    fn finalize(&mut self, py: Python<'_>) -> PyResult<()> {
-        let pool = self.pool.clone_ref(py);
-        let handle = pool.try_borrow(py)?;
-        let ids = &handle.0;
-        let db = self
-            .index
-            .as_mut()
-            .ok_or_else(|| PyValueError::new_err("EntityIndex is closed"))?;
-        py.detach(|| db.finalize(ids)).map_err(index_error)
+    #[staticmethod]
+    fn open(py: Python<'_>, path: PathBuf) -> PyResult<Self> {
+        let index = py
+            .detach(|| EntityIndex::open(&path))
+            .map_err(index_error)?;
+        Ok(Self { index: Some(index) })
+    }
+
+    #[getter]
+    fn external(&self) -> PyResult<bool> {
+        Ok(self.inner()?.external())
     }
 
     fn scope(&self, datasets: Vec<String>) -> PyResult<Vec<u8>> {
@@ -111,10 +64,10 @@ impl PyEntityIndex {
         properties: HashSet<String>,
         consume: Py<PyAny>,
     ) -> PyResult<()> {
-        let handle = self.shared_pool(py, linker)?;
-        let names = &handle.0;
+        let pool = linker.pool.try_borrow(py)?;
         let db = self.inner()?;
         let selection = Selection {
+            pool: &pool.0,
             clusters: &linker.clusters,
             live,
             datasets: Some(scope),
@@ -126,7 +79,7 @@ impl PyEntityIndex {
             properties,
         };
         py.detach(|| {
-            db.project(names, &selection, &model, |batch| {
+            db.project(&selection, &model, |batch| {
                 Python::attach(|py| consume.call1(py, (batch,)))?;
                 Ok(())
             })
@@ -146,56 +99,56 @@ impl PyEntityIndex {
         live: bool,
         external: bool,
         scope: Option<&[u8]>,
-    ) -> PyResult<(Vec<Group>, usize)> {
-        let handle = self.shared_pool(py, linker)?;
-        let names = &handle.0;
+    ) -> PyResult<Vec<Group>> {
+        let pool = linker.pool.try_borrow(py)?;
         let db = self.inner()?;
         let selection = Selection {
+            pool: &pool.0,
             clusters: &linker.clusters,
             live,
             datasets: scope,
             external,
         };
-        py.detach(|| db.read_clusters(names, &ids, &selection))
+        py.detach(|| db.read_clusters(&ids, &selection))
             .map_err(index_error)
     }
 
+    #[allow(clippy::too_many_arguments)]
+    #[pyo3(signature=(start, schemata, linker, live, external, scope=None))]
+    fn scan(
+        &self,
+        py: Python<'_>,
+        start: u32,
+        schemata: Option<Vec<String>>,
+        linker: &ClusterIndex,
+        live: bool,
+        external: bool,
+        scope: Option<&[u8]>,
+    ) -> PyResult<Page> {
+        let pool = linker.pool.try_borrow(py)?;
+        let db = self.inner()?;
+        let selection = Selection {
+            pool: &pool.0,
+            clusters: &linker.clusters,
+            live,
+            datasets: scope,
+            external,
+        };
+        py.detach(|| db.scan(start, schemata.as_deref(), &selection))
+            .map_err(index_error)
+    }
+
+    #[pyo3(signature=(targets, pos, start, scope=None))]
     fn owners(
         &self,
         py: Python<'_>,
         targets: Vec<String>,
         pos: usize,
         start: u32,
+        scope: Option<&[u8]>,
     ) -> PyResult<(usize, u32, Vec<String>)> {
-        let handle = self.pool.try_borrow(py)?;
-        let names = &handle.0;
         let db = self.inner()?;
-        py.detach(|| db.owners(names, &targets, pos, start))
-            .map_err(index_error)
-    }
-
-    fn get_many(&self, py: Python<'_>, ids: Vec<String>) -> PyResult<Vec<Option<Vec<Row>>>> {
-        let pool = self.pool.clone_ref(py);
-        let handle = pool.try_borrow(py)?;
-        let names = &handle.0;
-        let db = self.inner()?;
-        py.detach(|| db.get_many(names, &ids)).map_err(index_error)
-    }
-
-    #[pyo3(signature=(start,limit,schema=None,target=None))]
-    fn page(
-        &self,
-        py: Python<'_>,
-        start: u32,
-        limit: usize,
-        schema: Option<&str>,
-        target: Option<&str>,
-    ) -> PyResult<Vec<(u32, String)>> {
-        let pool = self.pool.clone_ref(py);
-        let handle = pool.try_borrow(py)?;
-        let ids = &handle.0;
-        let db = self.inner()?;
-        py.detach(|| db.page(ids, start, limit, schema, target))
+        py.detach(|| db.owners(&targets, pos, start, scope))
             .map_err(index_error)
     }
 

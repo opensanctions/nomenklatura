@@ -16,7 +16,10 @@ crate-type = ["cdylib", "rlib"]
 python = ["dep:pyo3"]
 
 [dependencies]
+arrow-array = "60"
+arrow-schema = "60"
 hashbrown = { version = "0.17", default-features = false }
+parquet = { version = "60", default-features = false, features = ["arrow", "zstd"] }
 pyo3 = { version = "0.30", optional = true }
 redb = "5"
 tempfile = "3"

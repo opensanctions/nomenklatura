@@ -1,222 +1,365 @@
-//! Immutable source records, reverse edges and schema lookups.
-use super::codec::Dictionary;
-use super::{Group, Row, Selection};
+//! Read clusters by ID, scan a view once per entity, and follow reverse edges.
+use super::codec::{Row, Statement, label, unpack_id};
+use super::{
+    CACHE, Group, IDS, INCOMING, LABELS, META, NAMES, RECORDS, SCHEMATA, Selection, VERSION,
+    target_key, visible,
+};
 use crate::identifiers::IdentifierPool;
 use crate::{Result, invalid};
-use redb::{Database, ReadableDatabase, ReadableTable, TableDefinition};
+use redb::{Database, Range, ReadOnlyTable, ReadTransaction, ReadableDatabase, ReadableTable};
+use std::iter::Peekable;
 use std::path::Path;
 
-pub(super) const RECORDS: TableDefinition<u32, &[u8]> = TableDefinition::new("records");
-const NAMES: TableDefinition<u32, &str> = TableDefinition::new("identifiers");
-const LABELS: TableDefinition<u32, &str> = TableDefinition::new("labels");
-const INCOMING: TableDefinition<(u32, u32), ()> = TableDefinition::new("incoming");
-pub(super) const SCHEMAS: TableDefinition<(u32, u32), ()> = TableDefinition::new("schemata");
-const META: TableDefinition<&str, u32> = TableDefinition::new("entity_metadata");
-const VERSION: u32 = 3;
+/// Statements returned by one scan call before it hands back to the caller.
+const PAGE: usize = 8192;
+
+/// Clusters as (canonical ID, statements), and the block to continue from.
+pub type Page = (Vec<(String, Group)>, Option<u32>);
+
+/// One block of a cluster: the member's ID, the block and its dataset label.
+pub(super) type Block<'k> = (&'k str, u32, u32);
 
 pub struct EntityIndex {
     pub(super) db: Database,
-    sealed: bool,
-    pub(super) dict: Dictionary,
+    pub(super) labels: IdentifierPool,
+    external: bool,
 }
 
-impl EntityIndex {
-    pub fn create(path: &Path) -> Result<Self> {
-        std::fs::File::create_new(path)?;
-        let db = Database::builder().set_cache_size(16 << 20).create(path)?;
+pub(super) struct Tables {
+    records: ReadOnlyTable<(u32, u32), &'static [u8]>,
+    names: ReadOnlyTable<u32, (&'static str, u32)>,
+    ids: ReadOnlyTable<(&'static str, u32), u32>,
+    schemata: ReadOnlyTable<(u32, u32), ()>,
+}
+
+impl Tables {
+    fn open(tx: &ReadTransaction) -> Result<Self> {
         Ok(Self {
-            db,
-            sealed: false,
-            dict: Dictionary::default(),
+            records: tx.open_table(RECORDS)?,
+            names: tx.open_table(NAMES)?,
+            ids: tx.open_table(IDS)?,
+            schemata: tx.open_table(SCHEMATA)?,
         })
     }
 
-    pub fn open(path: &Path, pool: &mut IdentifierPool) -> Result<Self> {
-        let db = Database::builder().set_cache_size(16 << 20).open(path)?;
-        let tx = db.begin_read()?;
-        let meta = tx.open_table(META)?;
-        if meta.get("version")?.map(|v| v.value()) != Some(VERSION) {
-            return Err(invalid("incompatible entity index, rebuild it").into());
-        }
-        tx.open_table(RECORDS)?;
-        tx.open_table(INCOMING)?;
-        tx.open_table(SCHEMAS)?;
-        let mut dict = Dictionary::default();
-        for entry in tx.open_table(NAMES)?.iter()? {
-            let (id, name) = entry?;
-            if dict.intern(pool, name.value())? != id.value() {
-                return Err(invalid("invalid identifier dictionary").into());
+    /// The blocks of every member of a cluster that the view can see.
+    fn blocks<'k, 'a: 'k>(
+        &self,
+        selection: &Selection<'a>,
+        key: &'k str,
+    ) -> Result<Vec<Block<'k>>> {
+        let mut blocks = Vec::new();
+        for member in selection.members(key) {
+            for entry in self.ids.range((member, 0)..=(member, u32::MAX))? {
+                let (id, dataset) = entry?;
+                let dataset = dataset.value();
+                if selection.in_scope(dataset) {
+                    blocks.push((member, id.value().1, dataset));
+                }
             }
         }
+        Ok(blocks)
+    }
+
+    pub(super) fn statements(
+        &self,
+        block: u32,
+        mut each: impl FnMut(Statement<'_>) -> Result<()>,
+    ) -> Result<()> {
+        for entry in self.records.range((block, 0)..=(block, u32::MAX))? {
+            each(Statement::decode(entry?.1.value())?)?;
+        }
+        Ok(())
+    }
+
+    /// Whether a block holds a statement of any listed schema. The hint is
+    /// tried first: blocks of one cluster mostly share a schema.
+    fn listed(&self, schemata: &[u32], hint: u32, block: u32) -> Result<bool> {
+        if self.schemata.get((hint, block))?.is_some() {
+            return Ok(true);
+        }
+        for &schema in schemata {
+            if schema != hint && self.schemata.get((schema, block))?.is_some() {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+}
+
+/// Blocks to consider for a scan, in block order.
+enum Candidates<'t> {
+    All(Box<Range<'t, u32, (&'static str, u32)>>),
+    Listed(Vec<(u32, SchemaRun<'t>)>),
+}
+
+/// The blocks listed under one schema.
+type SchemaRun<'t> = Peekable<Range<'t, (u32, u32), ()>>;
+
+impl Candidates<'_> {
+    /// The next block with its entity ID, dataset label and, for a listed
+    /// scan, one schema that listed it.
+    fn next(&mut self, tables: &Tables) -> Result<Option<(u32, String, u32, u32)>> {
+        let ranges = match self {
+            Self::All(range) => {
+                let Some(entry) = range.next() else {
+                    return Ok(None);
+                };
+                let (block, name) = entry?;
+                let (entity, dataset) = name.value();
+                return Ok(Some((block.value(), entity.to_owned(), dataset, 0)));
+            }
+            Self::Listed(ranges) => ranges,
+        };
+        // Merge the per-schema runs so that a block listed twice comes up once.
+        let mut lowest: Option<(u32, u32)> = None;
+        for (schema, range) in ranges.iter_mut() {
+            match range.peek() {
+                Some(Ok((key, _))) => {
+                    let block = key.value().1;
+                    if lowest.is_none_or(|(least, _)| block < least) {
+                        lowest = Some((block, *schema));
+                    }
+                }
+                Some(Err(_)) => {
+                    if let Some(Err(error)) = range.next() {
+                        return Err(error.into());
+                    }
+                }
+                None => {}
+            }
+        }
+        let Some((block, schema)) = lowest else {
+            return Ok(None);
+        };
+        for (_, range) in ranges.iter_mut() {
+            if let Some(Ok((key, _))) = range.peek()
+                && key.value().1 == block
+            {
+                range.next();
+            }
+        }
+        let name = tables
+            .names
+            .get(block)?
+            .ok_or_else(|| invalid("block without a name"))?;
+        let (entity, dataset) = name.value();
+        Ok(Some((block, entity.to_owned(), dataset, schema)))
+    }
+}
+
+impl EntityIndex {
+    /// Refuse a file whose build did not complete or that has another format.
+    pub fn open(path: &Path) -> Result<Self> {
+        let db = Database::builder().set_cache_size(CACHE).open(path)?;
+        let tx = db.begin_read()?;
+        let stale = || invalid("incomplete or incompatible entity index, rebuild it");
+        let meta = match tx.open_table(META) {
+            Err(redb::TableError::TableDoesNotExist(_)) => return Err(stale().into()),
+            meta => meta?,
+        };
+        let field = |name: &str| meta.get(name).map(|v| v.map(|v| v.value()));
+        if field("version")? != Some(VERSION) || field("complete")? != Some(1) {
+            return Err(stale().into());
+        }
+        let external = field("external")? == Some(1);
+        let mut labels = IdentifierPool::default();
         for entry in tx.open_table(LABELS)?.iter()? {
             let (id, name) = entry?;
-            if dict.labels.intern(name.value()).map_err(invalid)?.index() != id.value() as usize {
+            if labels.intern(name.value()).map_err(invalid)?.index() != id.value() as usize {
                 return Err(invalid("invalid label dictionary").into());
             }
         }
         Ok(Self {
             db,
-            sealed: true,
-            dict,
+            labels,
+            external,
         })
     }
 
-    fn require_build(&self) -> Result<()> {
-        if self.sealed {
-            return Err(invalid("entity index is immutable").into());
-        }
-        Ok(())
-    }
-
-    pub fn add_batch(
-        &mut self,
-        pool: &mut IdentifierPool,
-        records: &[(String, Vec<Row>)],
-    ) -> Result<()> {
-        self.require_build()?;
-        let mut tx = self.db.begin_write()?;
-        // Only the final transaction publishes a readable index. Its durable
-        // commit also persists all prior batches.
-        tx.set_durability(redb::Durability::None)?;
-        {
-            let mut table = tx.open_table(RECORDS)?;
-            let mut incoming = tx.open_table(INCOMING)?;
-            let mut schemas = tx.open_table(SCHEMAS)?;
-            for (id, rows) in records {
-                let source = self.dict.intern(pool, id)?;
-                let (payload, kinds, targets) = self.dict.encode(pool, rows)?;
-                if table.insert(source, payload.as_slice())?.is_some() {
-                    return Err(invalid(&format!("duplicate source ID {id}")).into());
-                }
-                for target in targets {
-                    incoming.insert((target, source), ())?;
-                }
-                for kind in kinds {
-                    schemas.insert((kind, source), ())?;
-                }
-            }
-        }
-        tx.commit()?;
-        Ok(())
-    }
-
-    pub fn finalize(&mut self, pool: &IdentifierPool) -> Result<()> {
-        self.require_build()?;
-        let tx = self.db.begin_write()?;
-        tx.open_table(RECORDS)?;
-        tx.open_table(INCOMING)?;
-        tx.open_table(SCHEMAS)?;
-        {
-            let mut names = tx.open_table(NAMES)?;
-            for i in 0..self.dict.shared.len() {
-                names.insert(i as u32, self.dict.name(pool, i as u32)?)?;
-            }
-            let mut labels = tx.open_table(LABELS)?;
-            for i in 0..self.dict.labels.len() {
-                labels.insert(i as u32, self.dict.labels.resolve(i).unwrap())?;
-            }
-        }
-        tx.open_table(META)?.insert("version", VERSION)?;
-        tx.commit()?;
-        self.sealed = true;
-        Ok(())
-    }
-
-    pub(super) fn readable(&self) -> Result<()> {
-        if !self.sealed {
-            return Err(invalid("unfinished entity index").into());
-        }
-        Ok(())
-    }
-
-    pub fn get_many(&self, pool: &IdentifierPool, ids: &[String]) -> Result<Vec<Option<Vec<Row>>>> {
-        self.readable()?;
-        let tx = self.db.begin_read()?;
-        let table = tx.open_table(RECORDS)?;
-        ids.iter()
-            .map(|id| {
-                let Some(key) = self.dict.lookup(pool, id) else {
-                    return Ok(None);
-                };
-                table
-                    .get(key)?
-                    .map(|v| self.dict.decode(pool, v.value(), None, &mut 0))
-                    .transpose()
-            })
-            .collect()
+    /// Whether external statements were kept when the store was built.
+    pub fn external(&self) -> bool {
+        self.external
     }
 
     pub fn scope(&self, datasets: &[String]) -> Vec<u8> {
-        let mut visible = vec![0; self.dict.labels.len()];
+        let mut visible = vec![0; self.labels.len()];
         for name in datasets {
-            if let Some(code) = self.dict.labels.lookup(name) {
+            if let Some(code) = self.labels.lookup(name) {
                 visible[code.index()] = 1;
             }
         }
         visible
     }
 
-    /// The caller supplies canonical keys and consumes a prefix of the request.
-    /// Finish the current cluster even if its records exceed the batch budget.
-    pub fn read_clusters(
-        &self,
-        pool: &IdentifierPool,
-        ids: &[String],
-        selection: &Selection<'_>,
-    ) -> Result<(Vec<Group>, usize)> {
-        self.readable()?;
-        let tx = self.db.begin_read()?;
-        let table = tx.open_table(RECORDS)?;
-        let mut groups = Vec::with_capacity(ids.len());
-        let mut bytes = 0;
-        let mut discarded = 0;
-        for key in ids {
-            let mut group = Vec::new();
-            if let Some(first) = pool.lookup(key) {
-                for member in selection.clusters.members_or_self(first) {
-                    let Some(local) = self.dict.local_id(member) else {
-                        continue;
-                    };
-                    if let Some(data) = table.get(local)? {
-                        bytes += data.value().len();
-                        let rows = self.dict.decode(
-                            pool,
-                            data.value(),
-                            Some(selection),
-                            &mut discarded,
-                        )?;
-                        group.push((self.dict.name(pool, local)?.to_owned(), rows));
-                    }
-                }
-                group.sort_unstable_by(|a, b| a.0.cmp(&b.0));
-            }
-            groups.push(group);
-            if bytes >= 4 << 20 {
-                break;
-            }
-        }
-        Ok((groups, discarded))
+    fn row(&self, selection: &Selection<'_>, dataset: &str, s: &Statement<'_>) -> Result<Row> {
+        let text = |code: u32| label(&self.labels, code).map(str::to_owned);
+        let resolved = if s.reference {
+            selection.canonical(s.value)
+        } else {
+            s.value
+        };
+        // Mirror Statement.clone: changing the value invalidates the ID.
+        let (id, original) = if resolved != s.value {
+            (
+                String::new(),
+                s.original.filter(|v| !v.is_empty()).or(Some(s.value)),
+            )
+        } else {
+            (unpack_id(&s.id), s.original)
+        };
+        Ok((
+            text(s.prop)?,
+            text(s.schema)?,
+            resolved.to_owned(),
+            dataset.to_owned(),
+            s.lang.map(text).transpose()?,
+            original.map(str::to_owned),
+            s.first_seen.map(text).transpose()?,
+            s.external,
+            id,
+            s.last_seen.map(text).transpose()?,
+            s.origin.map(str::to_owned),
+            s.reference,
+        ))
     }
 
-    /// A page can span multiple raw targets in a single transaction.
+    fn group(
+        &self,
+        tables: &Tables,
+        selection: &Selection<'_>,
+        blocks: &[Block<'_>],
+        count: &mut usize,
+    ) -> Result<Group> {
+        let mut group = Vec::with_capacity(blocks.len());
+        for &(member, block, dataset) in blocks {
+            let dataset = label(&self.labels, dataset)?;
+            let mut rows = Vec::new();
+            tables.statements(block, |statement| {
+                if !statement.external || selection.external {
+                    rows.push(self.row(selection, dataset, &statement)?);
+                }
+                Ok(())
+            })?;
+            if !rows.is_empty() {
+                *count += rows.len();
+                group.push((member.to_owned(), rows));
+            }
+        }
+        Ok(group)
+    }
+
+    /// Read the cluster of each key: member by member, block by block.
+    pub fn read_clusters(&self, ids: &[String], selection: &Selection<'_>) -> Result<Vec<Group>> {
+        let tx = self.db.begin_read()?;
+        let tables = Tables::open(&tx)?;
+        ids.iter()
+            .map(|key| {
+                let blocks = tables.blocks(selection, key)?;
+                self.group(&tables, selection, &blocks, &mut 0)
+            })
+            .collect()
+    }
+
+    /// Visit each cluster of the view once, from block `start` on. A cluster
+    /// is visited at the lowest of its blocks that the walk comes across, so
+    /// nothing has to be remembered. `visit` returns false to stop; the
+    /// result is then the block to resume from.
+    pub(super) fn walk(
+        &self,
+        tx: &ReadTransaction,
+        start: u32,
+        schemata: Option<&[String]>,
+        selection: &Selection<'_>,
+        mut visit: impl FnMut(&Tables, &str, &[Block<'_>]) -> Result<bool>,
+    ) -> Result<Option<u32>> {
+        let tables = Tables::open(tx)?;
+        let schemata: Option<Vec<u32>> = schemata.map(|names| {
+            let found = names.iter().filter_map(|name| self.labels.lookup(name));
+            found.map(|id| id.index() as u32).collect()
+        });
+        let mut candidates = match &schemata {
+            None => Candidates::All(Box::new(tables.names.range(start..)?)),
+            Some(labels) => {
+                let mut ranges = Vec::with_capacity(labels.len());
+                for &schema in labels {
+                    let range = tables
+                        .schemata
+                        .range((schema, start)..=(schema, u32::MAX))?;
+                    ranges.push((schema, range.peekable()));
+                }
+                Candidates::Listed(ranges)
+            }
+        };
+        while let Some((block, entity, dataset, hint)) = candidates.next(&tables)? {
+            if !selection.in_scope(dataset) {
+                continue;
+            }
+            let blocks = tables.blocks(selection, &entity)?;
+            let mut first = true;
+            for &(_, other, _) in &blocks {
+                if other < block
+                    && match &schemata {
+                        None => true,
+                        Some(labels) => tables.listed(labels, hint, other)?,
+                    }
+                {
+                    first = false;
+                    break;
+                }
+            }
+            if first && !visit(&tables, selection.canonical(&entity), &blocks)? {
+                return Ok(Some(block + 1));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Read one page of a scan as (canonical ID, statements) and the block
+    /// to continue from, if any. With `schemata`, only clusters holding a
+    /// statement of one of them are returned.
+    pub fn scan(
+        &self,
+        start: u32,
+        schemata: Option<&[String]>,
+        selection: &Selection<'_>,
+    ) -> Result<Page> {
+        let tx = self.db.begin_read()?;
+        let mut page = Vec::new();
+        let mut count = 0;
+        let next = self.walk(&tx, start, schemata, selection, |tables, key, blocks| {
+            let group = self.group(tables, selection, blocks, &mut count)?;
+            page.push((key.to_owned(), group));
+            Ok(count < PAGE)
+        })?;
+        Ok((page, next))
+    }
+
+    /// Source entities with a statement referring to any of the targets. A
+    /// page can span several targets; continue from the returned position.
     pub fn owners(
         &self,
-        pool: &IdentifierPool,
         targets: &[String],
         mut pos: usize,
         mut start: u32,
+        scope: Option<&[u8]>,
     ) -> Result<(usize, u32, Vec<String>)> {
-        self.readable()?;
         let tx = self.db.begin_read()?;
-        let table = tx.open_table(INCOMING)?;
+        let incoming = tx.open_table(INCOMING)?;
+        let names = tx.open_table(NAMES)?;
         let mut rows = Vec::new();
         while pos < targets.len() {
-            if let Some(key) = self.dict.lookup(pool, &targets[pos]) {
-                for entry in table.range((key, start)..=(key, u32::MAX))? {
-                    let id = entry?.0.value().1;
-                    rows.push(self.dict.name(pool, id)?.to_owned());
+            let key = target_key(&targets[pos]);
+            for entry in incoming.range((key, start)..=(key, u32::MAX))? {
+                let block = entry?.0.value().1;
+                let name = names
+                    .get(block)?
+                    .ok_or_else(|| invalid("block without a name"))?;
+                let (entity, dataset) = name.value();
+                if visible(scope, dataset) {
+                    rows.push(entity.to_owned());
                     if rows.len() == 512 {
-                        return Ok((pos, id + 1, rows));
+                        return Ok((pos, block + 1, rows));
                     }
                 }
             }
@@ -224,111 +367,5 @@ impl EntityIndex {
             pos += 1;
         }
         Ok((pos, 0, rows))
-    }
-
-    /// Keyset pagination bounds read transactions even for very popular targets.
-    pub fn page(
-        &self,
-        pool: &IdentifierPool,
-        start: u32,
-        limit: usize,
-        schema: Option<&str>,
-        target: Option<&str>,
-    ) -> Result<Vec<(u32, String)>> {
-        self.readable()?;
-        let tx = self.db.begin_read()?;
-        let mut rows = Vec::new();
-        let mut push = |id| -> Result<()> {
-            rows.push((id, self.dict.name(pool, id)?.to_owned()));
-            Ok(())
-        };
-        if schema.is_none() && target.is_none() {
-            for entry in tx.open_table(RECORDS)?.range(start..)?.take(limit) {
-                push(entry?.0.value())?;
-            }
-        } else {
-            let (table, key) = match (schema, target) {
-                (Some(s), None) => (
-                    SCHEMAS,
-                    self.dict.labels.lookup(s).map(|id| id.index() as u32),
-                ),
-                (None, Some(t)) => (INCOMING, self.dict.lookup(pool, t)),
-                _ => return Err(invalid("choose schema or target").into()),
-            };
-            if let Some(key) = key {
-                for entry in tx
-                    .open_table(table)?
-                    .range((key, start)..=(key, u32::MAX))?
-                    .take(limit)
-                {
-                    push(entry?.0.value().1)?;
-                }
-            }
-        }
-        Ok(rows)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn rejects_previous_codec_before_reading_records() -> Result<()> {
-        let dir = tempfile::tempdir()?;
-        let path = dir.path().join("v2.redb");
-        let db = Database::create(&path)?;
-        let tx = db.begin_write()?;
-        tx.open_table(META)?.insert("version", 2)?;
-        tx.commit()?;
-        drop(db);
-        let result = EntityIndex::open(&path, &mut IdentifierPool::default());
-        assert_eq!(
-            result.err().unwrap().to_string(),
-            "incompatible entity index, rebuild it"
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn immutable_index_remaps_identifiers_on_reopen() -> Result<()> {
-        let dir = tempfile::tempdir()?;
-        let path = dir.path().join("entities.redb");
-        let mut pool = IdentifierPool::default();
-        let mut index = EntityIndex::create(&path)?;
-        let rows: Vec<Row> = vec![(
-            "parent".into(),
-            "Company".into(),
-            "org".into(),
-            "source".into(),
-            None,
-            Some("".into()),
-            Some("2025".into()),
-            true,
-            "0123456789abcdef0123456789abcdef01234567".into(),
-            None,
-            Some("test".into()),
-            true,
-        )];
-        let batch = [("child".into(), rows.clone())];
-        index.add_batch(&mut pool, &batch)?;
-        assert!(index.get_many(&pool, &["child".into()]).is_err());
-        assert!(index.add_batch(&mut pool, &batch).is_err());
-        index.finalize(&pool)?;
-        assert!(index.add_batch(&mut pool, &batch).is_err());
-        drop(index);
-
-        let mut fresh = IdentifierPool::default();
-        fresh.intern("org").map_err(invalid)?;
-        let index = EntityIndex::open(&path, &mut fresh)?;
-        assert_eq!(
-            index.get_many(&fresh, &["org".into(), "child".into()])?,
-            vec![None, Some(rows)]
-        );
-        let owners = vec![(0, "child".to_owned())];
-        assert_eq!(index.page(&fresh, 0, 1, None, Some("org"))?, owners);
-        assert_eq!(index.page(&fresh, 0, 1, Some("Company"), None)?, owners);
-        assert!(index.page(&fresh, 1, 1, None, Some("org"))?.is_empty());
-        Ok(())
     }
 }

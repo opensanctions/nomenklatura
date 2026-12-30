@@ -37,16 +37,16 @@ impl PyPairQueue {
         scope: &[u8],
     ) -> PyResult<Option<ResolvedPair>> {
         let db = store.inner()?;
-        let pool = store.shared_pool(py, linker)?;
-        let names = &pool.0;
+        let pool = linker.pool.try_borrow(py)?;
         let selection = Selection {
+            pool: &pool.0,
             clusters: &linker.clusters,
             live,
             external,
             datasets: Some(scope),
         };
         let decisions = &linker.decisions;
-        py.detach(|| self.0.read_pair(db, names, &selection, decisions))
+        py.detach(|| self.0.read_pair(db, &selection, decisions))
             .map_err(index_error)
     }
 }
