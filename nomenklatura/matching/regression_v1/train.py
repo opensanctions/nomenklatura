@@ -29,7 +29,7 @@ def pair_convert(pair: JudgedPair) -> tuple[list[float], int]:
 
 def pairs_to_arrays(
     pairs: Iterable[JudgedPair],
-) -> tuple[NDArray[np.float32], NDArray[np.float32]]:
+) -> tuple[NDArray[np.float64], NDArray[np.int64]]:
     """Parallelize feature computation for training data"""
     xrows = []
     yrows = []
