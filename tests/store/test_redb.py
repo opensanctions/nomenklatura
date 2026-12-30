@@ -290,7 +290,7 @@ def test_schema_filter_applies_to_the_merged_entity(companies: Path):
         ("entity_id", "''", "missing entity ID"),
         ("id", "'not-a-sha1'", "statement ID"),
         ("dataset", "'other'", "dataset"),
-        ("external", "'f'", "expected Boolean"),
+        ("external", "'f'", "expected BOOLEAN"),
     ],
 )
 def test_build_rejects_input_breaking_the_statement_contract(

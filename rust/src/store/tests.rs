@@ -1,10 +1,6 @@
 use super::*;
 use crate::Result;
-use arrow_array::{ArrayRef, BooleanArray, RecordBatch, StringArray, TimestampMicrosecondArray};
-use parquet::arrow::ArrowWriter;
-use parquet::file::properties::WriterProperties;
-use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::path::Path;
 
 // entity, schema, prop, value, external
 type Stmt = (&'static str, &'static str, &'static str, &'static str, bool);
@@ -15,44 +11,40 @@ fn id(n: usize) -> String {
     format!("{n:040x}")
 }
 
-/// Write a statement file with tiny row groups, so blocks span them.
-fn write(dir: &Path, dataset: &'static str, rows: &[Stmt]) -> Result<(String, PathBuf)> {
-    let n = rows.len();
-    let text = |values: Vec<&str>| Arc::new(StringArray::from(values)) as ArrayRef;
-    let none = || Arc::new(StringArray::from(vec![None::<&str>; n])) as ArrayRef;
-    let ids: Vec<String> = (0..n).map(|i| id(i + dataset.len() * 1000)).collect();
-    let batch = RecordBatch::try_from_iter([
-        ("id", text(ids.iter().map(String::as_str).collect())),
-        ("entity_id", text(rows.iter().map(|r| r.0).collect())),
-        ("schema", text(rows.iter().map(|r| r.1).collect())),
-        ("prop", text(rows.iter().map(|r| r.2).collect())),
-        ("value", text(rows.iter().map(|r| r.3).collect())),
-        ("dataset", text(vec![dataset; n])),
-        ("lang", none()),
-        ("original_value", none()),
-        ("origin", none()),
-        (
-            "external",
-            Arc::new(BooleanArray::from_iter(rows.iter().map(|r| Some(r.4)))) as ArrayRef,
-        ),
-        (
-            "first_seen",
-            Arc::new(TimestampMicrosecondArray::from(vec![None; n])) as ArrayRef,
-        ),
-        (
-            "last_seen",
-            Arc::new(TimestampMicrosecondArray::from(vec![SEEN; n])) as ArrayRef,
-        ),
-    ])?;
-    let path = dir.join(format!("{dataset}.parquet"));
-    let properties = WriterProperties::builder()
-        .set_max_row_group_row_count(Some(2))
-        .build();
-    let file = std::fs::File::create(&path)?;
-    let mut writer = ArrowWriter::try_new(file, batch.schema(), Some(properties))?;
-    writer.write(&batch)?;
-    writer.close()?;
-    Ok((dataset.to_owned(), path))
+/// Feed a dataset's statements in tiny batches, so blocks span them.
+/// `named` is the dataset the statements themselves claim.
+fn feed(build: &mut Build, dataset: &str, named: &str, rows: &[Stmt]) -> Result<()> {
+    for (n, batch) in rows.chunks(2).enumerate() {
+        build.write(dataset, |add| {
+            for (i, row) in batch.iter().enumerate() {
+                add(Source {
+                    id: &id(n * 2 + i + dataset.len() * 1000),
+                    entity_id: row.0,
+                    schema: row.1,
+                    prop: row.2,
+                    value: row.3,
+                    dataset: named,
+                    lang: None,
+                    original: None,
+                    origin: None,
+                    external: row.4,
+                    first_seen: None,
+                    last_seen: Some(SEEN),
+                })?;
+            }
+            Ok(())
+        })?;
+    }
+    Ok(())
+}
+
+fn build(path: &Path, files: &[(&str, &str, &[Stmt])], external: bool) -> Result<u64> {
+    let references = [("Ownership".to_owned(), "owner".to_owned())];
+    let mut build = Build::create(path, &references, external)?;
+    for (dataset, named, rows) in files {
+        feed(&mut build, dataset, named, rows)?;
+    }
+    build.finish()
 }
 
 struct Fixture {
@@ -65,13 +57,9 @@ struct Fixture {
 impl Fixture {
     fn new(files: &[(&'static str, &[Stmt])], external: bool) -> Result<Self> {
         let dir = tempfile::tempdir()?;
-        let mut sources = Vec::new();
-        for (dataset, rows) in files {
-            sources.push(write(dir.path(), dataset, rows)?);
-        }
         let path = dir.path().join("entities.redb");
-        let references = [("Ownership".to_owned(), "owner".to_owned())];
-        build(&path, &sources, &references, external)?;
+        let files: Vec<_> = files.iter().map(|(d, rows)| (*d, *d, *rows)).collect();
+        build(&path, &files, external)?;
         Ok(Self {
             index: EntityIndex::open(&path)?,
             _dir: dir,
@@ -254,9 +242,9 @@ fn owners_are_the_sources_referring_to_a_target_in_scope() -> Result<()> {
 #[test]
 fn unfinished_or_foreign_file_does_not_open() -> Result<()> {
     let dir = tempfile::tempdir()?;
-    let bad = write(dir.path(), "alpha", &[("", "Company", "name", "A", false)])?;
     let path = dir.path().join("unfinished.redb");
-    assert!(build(&path, &[bad], &[], true).is_err());
+    let bad: &[Stmt] = &[("", "Company", "name", "A", false)];
+    assert!(build(&path, &[("alpha", "alpha", bad)], true).is_err());
     let message = "incomplete or incompatible entity index, rebuild it";
     assert_eq!(EntityIndex::open(&path).err().unwrap().to_string(), message);
 
@@ -280,39 +268,13 @@ fn rows_breaking_the_statement_contract_fail_the_build() -> Result<()> {
         ("alpha", ("a", "Company", "", "A", true)),
         ("other", ("a", "Company", "name", "A", false)),
     ];
-    for (n, (dataset, row)) in cases.into_iter().enumerate() {
-        let (_, source) = write(dir.path(), dataset, &[row])?;
+    for (n, (named, row)) in cases.into_iter().enumerate() {
         let path = dir.path().join(format!("{n}.redb"));
-        let files = [("alpha".to_owned(), source)];
-        assert!(build(&path, &files, &[], false).is_err(), "case {n}");
+        let rows: &[Stmt] = &[row];
+        assert!(
+            build(&path, &[("alpha", named, rows)], false).is_err(),
+            "case {n}"
+        );
     }
-    Ok(())
-}
-
-#[test]
-fn file_with_missing_or_mistyped_columns_fails_the_build() -> Result<()> {
-    let dir = tempfile::tempdir()?;
-    let source = dir.path().join("columns.parquet");
-    let batch = RecordBatch::try_from_iter([
-        ("id", Arc::new(StringArray::from(vec![id(1)])) as ArrayRef),
-        (
-            "external",
-            Arc::new(StringArray::from(vec!["f"])) as ArrayRef,
-        ),
-    ])?;
-    let mut writer = ArrowWriter::try_new(std::fs::File::create(&source)?, batch.schema(), None)?;
-    writer.write(&batch)?;
-    writer.close()?;
-    let files = [("alpha".to_owned(), source)];
-    let error = build(&dir.path().join("columns.redb"), &files, &[], true);
-    let message = error.err().unwrap().to_string();
-    assert!(
-        message.contains("missing column \"entity_id\" (Utf8)"),
-        "{message}"
-    );
-    assert!(
-        message.contains("column \"external\" is Utf8, expected Boolean"),
-        "{message}"
-    );
     Ok(())
 }

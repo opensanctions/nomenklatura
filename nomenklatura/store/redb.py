@@ -7,8 +7,10 @@ from itertools import islice
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+import duckdb
 from followthemoney import DS, SE, Property, Schema, Statement, model, registry
 
+from nomenklatura import duck
 from nomenklatura._core import EntityIndex
 from nomenklatura.resolver import Linker, LiveLinker
 from nomenklatura.store.base import Store, View
@@ -17,24 +19,60 @@ if TYPE_CHECKING:
     from nomenklatura._core import EntityGroup
 
 
+# Rows cross into the extension in batches of this size, each one transaction.
+BATCH = 10_000
+
+
+def _statement_rows(
+    files: Iterable[tuple[str, Path | str]], external: bool
+) -> Generator[tuple[str, list[tuple[object, ...]]], None, None]:
+    columns = ", ".join(duck.STATEMENT_COLUMNS)
+    columns = columns.replace("first_seen", "epoch_us(first_seen)")
+    columns = columns.replace("last_seen", "epoch_us(last_seen)")
+    query = f"SELECT {columns} FROM statement_file"
+    if not external:
+        query += " WHERE NOT external"
+    with duck.connect() as conn:
+        # A block is a run of one entity's rows, so file order must survive.
+        conn.execute("SET preserve_insertion_order = true")
+        for dataset, source in files:
+            location = str(source).replace("'", "''")
+            try:
+                conn.execute(
+                    "CREATE OR REPLACE TEMP VIEW statement_file AS "
+                    f"SELECT * FROM read_parquet('{location}')"
+                )
+            except duckdb.IOException as exc:
+                raise OSError(f"{source}: {exc}") from exc
+            duck.validate_statement_relation(conn, "statement_file")
+            conn.execute(query)
+            while rows := conn.fetchmany(BATCH):
+                yield dataset, rows
+
+
 def build_from_files(
-    path: Path, files: Iterable[tuple[str, Path]], *, external: bool = True
+    path: Path, files: Iterable[tuple[str, Path | str]], *, external: bool = True
 ) -> int:
     """Build a store at `path` from one statement parquet file per dataset.
 
     Use this to load a scope straight from its dataset artifacts: the files
-    are read once, in the order given, and need not be sorted. Each file must
-    satisfy the statement contract and hold only its dataset's statements.
-    Pass `external=False` when no reader will ask for an external view; the
-    store is then smaller and refuses such views. Returns the number of
-    statements stored."""
+    are read once, in the order given, and need not be sorted. A file is a
+    local path or any location DuckDB can read. Each must satisfy the
+    statement contract and hold only its dataset's statements. Pass
+    `external=False` when no reader will ask for an external view; the store
+    is then smaller and refuses such views. Returns the number of statements
+    stored."""
     references = [
         (schema.name, prop.name)
         for schema in model.schemata.values()
         for prop in schema.properties.values()
         if prop.type == registry.entity
     ]
-    return EntityIndex.build(path, list(files), references, external)
+    rows = _statement_rows(files, external)
+    try:
+        return EntityIndex.build(path, references, external, rows)
+    finally:
+        rows.close()
 
 
 class RedbStore(Store[DS, SE]):

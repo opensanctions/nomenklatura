@@ -7,11 +7,10 @@ mod index;
 mod projection;
 #[cfg(feature = "python")]
 pub(crate) mod python;
-mod reader;
 #[cfg(test)]
 mod tests;
 
-pub use build::build;
+pub use build::{Build, Source};
 pub use codec::Row;
 pub use index::{EntityIndex, Page};
 pub use projection::{Projected, Projection};

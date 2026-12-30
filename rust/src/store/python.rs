@@ -1,8 +1,10 @@
-use super::{EntityIndex, Group, Page, Projection, Selection};
+use super::{Build, EntityIndex, Group, Page, Projection, Selection, Source};
+use crate::invalid;
 use crate::linker::python::ClusterIndex;
 use crate::python::index_error;
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
+use pyo3::types::{PyList, PyTuple};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
 
@@ -21,16 +23,51 @@ impl PyEntityIndex {
 
 #[pymethods]
 impl PyEntityIndex {
+    /// Build from an iterable of (dataset, rows). A row is a tuple of the
+    /// nine text columns in contract order, `external`, then the two seen
+    /// times as microseconds.
     #[staticmethod]
     fn build(
-        py: Python<'_>,
         path: PathBuf,
-        files: Vec<(String, PathBuf)>,
         references: Vec<(String, String)>,
         external: bool,
+        feed: &Bound<'_, PyAny>,
     ) -> PyResult<u64> {
-        py.detach(|| super::build(&path, &files, &references, external))
-            .map_err(index_error)
+        // An error raised while reading a row is the caller's, as it is.
+        let raised = |e: Box<dyn std::error::Error + Send + Sync>| match e.downcast::<PyErr>() {
+            Ok(error) => *error,
+            Err(e) => index_error(e),
+        };
+        let mut build = Build::create(&path, &references, external).map_err(index_error)?;
+        for item in feed.try_iter()? {
+            let (dataset, rows): (String, Bound<'_, PyList>) = item?.extract()?;
+            build
+                .write(&dataset, |add| {
+                    for row in rows.iter() {
+                        let row = row.cast::<PyTuple>().map_err(PyErr::from)?;
+                        let required = |i: usize| -> crate::Result<&str> {
+                            Ok(text(row, i)?.ok_or_else(|| invalid("missing statement column"))?)
+                        };
+                        add(Source {
+                            id: required(0)?,
+                            entity_id: required(1)?,
+                            schema: required(2)?,
+                            prop: required(3)?,
+                            value: required(4)?,
+                            dataset: required(5)?,
+                            lang: text(row, 6)?,
+                            original: text(row, 7)?,
+                            origin: text(row, 8)?,
+                            external: row.get_borrowed_item(9)?.extract()?,
+                            first_seen: row.get_borrowed_item(10)?.extract()?,
+                            last_seen: row.get_borrowed_item(11)?.extract()?,
+                        })?;
+                    }
+                    Ok(())
+                })
+                .map_err(raised)?;
+        }
+        build.finish().map_err(index_error)
     }
 
     #[staticmethod]
@@ -156,4 +193,8 @@ impl PyEntityIndex {
         let index = self.index.take();
         py.detach(|| drop(index));
     }
+}
+
+fn text<'a>(row: &'a Bound<'_, PyTuple>, i: usize) -> PyResult<Option<&'a str>> {
+    row.get_borrowed_item(i)?.extract()
 }

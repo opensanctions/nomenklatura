@@ -1,4 +1,4 @@
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from os import PathLike
 from pathlib import Path
 
@@ -60,9 +60,9 @@ class EntityIndex:
     @staticmethod
     def build(
         path: str | PathLike[str],
-        files: list[tuple[str, Path]],
         references: list[tuple[str, str]],
         external: bool,
+        feed: Iterable[tuple[str, list[tuple[object, ...]]]],
     ) -> int: ...
     @staticmethod
     def open(path: str | PathLike[str]) -> EntityIndex: ...
