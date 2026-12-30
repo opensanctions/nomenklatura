@@ -14,13 +14,14 @@ from tempfile import TemporaryDirectory
 
 from followthemoney import Dataset
 
+from contrib.redb_input import build_from_relation
 from nomenklatura import Judgement, Resolver, duck
 from nomenklatura.blocker.index import Index
 from nomenklatura.db import make_session
 from nomenklatura.matching import DefaultAlgorithm
 from nomenklatura.resolver import Linker
 from nomenklatura.store.duckdb_batch import DuckDBBatchStore
-from nomenklatura.store.redb import RedbStore, build_from_relation
+from nomenklatura.store.redb import RedbStore
 
 
 def run(args, root, stack):
@@ -35,7 +36,7 @@ def run(args, root, stack):
         start = time.perf_counter()
         if args.backend == "redb":
             path = root / (table + ".redb")
-            build_from_relation(path, db, table, pool=linker.pool)
+            build_from_relation(path, db, table)
             store = RedbStore(scope, linker, path)
         else:
             store = DuckDBBatchStore(scope, linker, db, table)

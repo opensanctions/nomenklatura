@@ -11,10 +11,11 @@ from time import perf_counter
 
 from followthemoney import Dataset
 
+from contrib.redb_input import build_from_relation
 from nomenklatura import duck
 from nomenklatura.resolver import LiveLinker
 from nomenklatura.store.duckdb_batch import DuckDBBatchStore
-from nomenklatura.store.redb import RedbStore, build_from_relation
+from nomenklatura.store.redb import RedbStore
 
 
 def benchmark(source: Path, dataset: str, backend: str, work: Path) -> dict:
@@ -28,7 +29,7 @@ def benchmark(source: Path, dataset: str, backend: str, work: Path) -> dict:
     path = work / "entities.redb"
     start = perf_counter()
     if backend == "redb":
-        build_from_relation(path, db, "input", pool=linker.pool)
+        build_from_relation(path, db, "input")
         store = RedbStore(scope, linker, path)
     else:
         store = DuckDBBatchStore(scope, linker, db, "input")

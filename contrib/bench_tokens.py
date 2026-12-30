@@ -17,7 +17,7 @@ from contrib.bench_enrich import supervisor
 def prepare(work, snapshot):
     import duckdb
 
-    from nomenklatura.store.redb import build_from_relation
+    from contrib.redb_input import build_from_relation
 
     config = {
         "threads": 1,
