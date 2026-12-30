@@ -174,7 +174,8 @@ def test_xref_live_decisions(tmp_path, db_session, resolver, monkeypatch):
 def test_native_xref_live_queue(tmp_path, db_session, resolver):
     from followthemoney import Statement
 
-    from nomenklatura.store.redb import RedbStore, build
+    from nomenklatura.store.redb import RedbStore
+    from tests.store.util import build
 
     dataset = Dataset.make({"name": "live"})
     path = tmp_path / "source.redb"

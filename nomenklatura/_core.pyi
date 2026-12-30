@@ -1,5 +1,6 @@
 from collections.abc import Callable
 from os import PathLike
+from pathlib import Path
 
 IndexRow = tuple[str, str, list[tuple[str, str]]]
 
@@ -16,7 +17,7 @@ class PairQueue:
         live: bool,
         external: bool,
         scope: bytes,
-    ) -> tuple[str, Group, str, Group, float] | None: ...
+    ) -> tuple[str, EntityGroup, str, EntityGroup, float] | None: ...
 
 class BlockerIndex:
     """Immutable rare-first index. Each row is an ID, schema and field/token pairs."""
@@ -50,22 +51,23 @@ EntityRow = tuple[
     bool,
 ]
 
-Group = list[tuple[str, list[EntityRow]]]
+EntityGroup = list[tuple[str, list[EntityRow]]]
 
 ProjectedRow = tuple[str, str, list[tuple[str, str]]]
 
 class EntityIndex:
-    """Immutable raw entities, indexed by source, schema and raw reference."""
+    """Immutable source statements, indexed by entity, schema and reference."""
     @staticmethod
-    def create(
-        path: str | PathLike[str], pool: IdentifierPool | None = None
-    ) -> EntityIndex: ...
+    def build(
+        path: str | PathLike[str],
+        files: list[tuple[str, Path]],
+        references: list[tuple[str, str]],
+        external: bool,
+    ) -> int: ...
     @staticmethod
-    def open(
-        path: str | PathLike[str], pool: IdentifierPool | None = None
-    ) -> EntityIndex: ...
-    def add_batch(self, records: list[tuple[str, list[EntityRow]]]) -> None: ...
-    def finalize(self) -> None: ...
+    def open(path: str | PathLike[str]) -> EntityIndex: ...
+    @property
+    def external(self) -> bool: ...
     def scope(self, datasets: list[str]) -> bytes: ...
     def _project(
         self,
@@ -85,18 +87,19 @@ class EntityIndex:
         live: bool,
         external: bool,
         scope: bytes | None = None,
-    ) -> tuple[list[list[tuple[str, list[EntityRow]]]], int]: ...
-    def owners(
-        self, targets: list[str], pos: int, start: int
-    ) -> tuple[int, int, list[str]]: ...
-    def get_many(self, ids: list[str]) -> list[list[EntityRow] | None]: ...
-    def page(
+    ) -> list[EntityGroup]: ...
+    def scan(
         self,
         start: int,
-        limit: int,
-        schema: str | None = None,
-        target: str | None = None,
-    ) -> list[tuple[int, str]]: ...
+        schemata: list[str] | None,
+        linker: ClusterIndex,
+        live: bool,
+        external: bool,
+        scope: bytes | None = None,
+    ) -> tuple[list[tuple[str, EntityGroup]], int | None]: ...
+    def owners(
+        self, targets: list[str], pos: int, start: int, scope: bytes | None = None
+    ) -> tuple[int, int, list[str]]: ...
     def close(self) -> None: ...
 
 class IdentifierPool:

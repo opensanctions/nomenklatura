@@ -1,142 +1,40 @@
-"""Immutable source statements and raw adjacency with resolution on read."""
+"""Immutable source statements with resolution on read."""
 
 from __future__ import annotations
 
 from collections.abc import Generator, Iterable, Iterator
-from itertools import groupby, islice
-from operator import itemgetter
+from itertools import islice
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from duckdb import DuckDBPyConnection
-from followthemoney import DS, SE, Property, Schema, Statement, registry
-from followthemoney.statement.util import get_prop_type
+from followthemoney import DS, SE, Property, Schema, Statement, model, registry
 
-from nomenklatura import duck
-from nomenklatura._core import EntityIndex, IdentifierPool
+from nomenklatura._core import EntityIndex
 from nomenklatura.resolver import Linker, LiveLinker
 from nomenklatura.store.base import Store, View
-from nomenklatura.store.duckdb_batch import STMT_COLUMNS
 
 if TYPE_CHECKING:
-    from nomenklatura._core import EntityRow
+    from nomenklatura._core import EntityGroup
 
 
-def _row(s: Statement) -> EntityRow:
-    if s.id is None:
-        raise ValueError("Missing statement ID")
-    return (
-        s.prop,
-        s.schema,
-        s.value,
-        s.dataset,
-        s.lang,
-        s.original_value,
-        s.first_seen,
-        s.external,
-        s.id,
-        s.last_seen,
-        s.origin,
-        s.prop_type == registry.entity.name,
-    )
+def build_from_files(
+    path: Path, files: Iterable[tuple[str, Path]], *, external: bool = True
+) -> int:
+    """Build a store at `path` from one statement parquet file per dataset.
 
-
-def build(
-    path: Path, statements: Iterable[Statement], *, pool: IdentifierPool | None = None
-) -> None:
-    """Stream groups ordered by source ID. A source may appear only once."""
-    _build(path, ((s.entity_id, _row(s)) for s in statements), pool)
-
-
-def _build(
-    path: Path, records: Iterable[tuple[str, EntityRow]], pool: IdentifierPool | None
-) -> None:
-    index = EntityIndex.create(path, pool)
-    try:
-        batch: list[tuple[str, list[EntityRow]]] = []
-        size = 0
-        for key, group in groupby(records, key=itemgetter(0)):
-            if not key:
-                raise ValueError("Missing source entity ID")
-            rows = [row for _, row in group]
-            batch.append((key, rows))
-            size += len(rows)
-            if size >= 8192:
-                index.add_batch(batch)
-                batch.clear()
-                size = 0
-        if batch:
-            index.add_batch(batch)
-        index.finalize()
-    finally:
-        index.close()
-
-
-def build_from_relation(
-    path: Path,
-    conn: DuckDBPyConnection,
-    relation: str,
-    *,
-    pool: IdentifierPool | None = None,
-    grouped_by_entity: bool = False,
-) -> None:
-    """Load statements, preserving all scopes and external rows.
-
-    A single Zavod artifact already groups rows by entity. Its caller must
-    preserve scan order. Sort only within each group to match the general
-    query. The index rejects a source appearing in two separate groups.
-    """
-    duck.validate_statement_relation(conn, relation)
-    source = relation
-    if not grouped_by_entity:
-        # Copy the rows into one table before sorting. A sort directly over a
-        # view of many files reserves memory per file and fails within seconds
-        # at limits that are ample for the data itself.
-        conn.execute(f"CREATE OR REPLACE TABLE redb_input AS SELECT * FROM {relation}")
-        source = "(SELECT * FROM redb_input ORDER BY entity_id, id)"
-    query = f"SELECT {STMT_COLUMNS} FROM {source} s"
-    result = conn.execute(query)
-
-    def records() -> Iterator[tuple[str, EntityRow]]:
-        # Construct FtM objects only on reads, after scope filtering.
-        while rows := result.fetchmany(4096):
-            for (
-                sid,
-                raw,
-                schema,
-                prop,
-                value,
-                ds,
-                lang,
-                orig,
-                origin,
-                ext,
-                first,
-                last,
-            ) in rows:
-                yield (
-                    raw,
-                    (
-                        prop,
-                        schema,
-                        value,
-                        ds,
-                        lang,
-                        orig,
-                        first,
-                        ext,
-                        sid,
-                        last,
-                        origin,
-                        get_prop_type(schema, prop) == registry.entity.name,
-                    ),
-                )
-
-    def ordered() -> Iterator[tuple[str, EntityRow]]:
-        for _, group in groupby(records(), key=itemgetter(0)):
-            yield from sorted(group, key=lambda record: record[1][8])
-
-    _build(path, ordered() if grouped_by_entity else records(), pool)
+    Use this to load a scope straight from its dataset artifacts: the files
+    are read once, in the order given, and need not be sorted. Each file must
+    satisfy the statement contract and hold only its dataset's statements.
+    Pass `external=False` when no reader will ask for an external view; the
+    store is then smaller and refuses such views. Returns the number of
+    statements stored."""
+    references = [
+        (schema.name, prop.name)
+        for schema in model.schemata.values()
+        for prop in schema.properties.values()
+        if prop.type == registry.entity
+    ]
+    return EntityIndex.build(path, list(files), references, external)
 
 
 class RedbStore(Store[DS, SE]):
@@ -144,10 +42,14 @@ class RedbStore(Store[DS, SE]):
 
     def __init__(self, dataset: DS, linker: Linker[SE], path: Path):
         super().__init__(dataset, linker)
-        self.pool = linker.pool
-        self.index = EntityIndex.open(path, self.pool)
+        self.index = EntityIndex.open(path)
+
+    def _check_external(self, external: bool) -> None:
+        if external and not self.index.external:
+            raise ValueError("The store was built without external statements")
 
     def view(self, scope: DS, external: bool = False) -> RedbView[DS, SE]:
+        self._check_external(external)
         return RedbView(self, scope, external)
 
     def _sources(self, canonical: str) -> list[str]:
@@ -163,24 +65,33 @@ class RedbStore(Store[DS, SE]):
         source = iter(ids)
         linker = self.linker
         while batch := list(islice(source, 128)):
-            while batch:
-                # A rollback can replace the index between batches.
-                groups, _ = self.index.read_clusters(
-                    batch,
-                    linker._index,
-                    isinstance(linker, LiveLinker),
-                    external,
-                    scope,
-                )
-                for canonical, group in zip(batch, groups, strict=False):
-                    entity = self._assemble_group(canonical, group)
-                    if entity is not None:
-                        yield entity
-                batch = batch[len(groups) :]
+            # A rollback can replace the linker's index between batches.
+            groups = self.index.read_clusters(
+                batch, linker._index, isinstance(linker, LiveLinker), external, scope
+            )
+            for canonical, group in zip(batch, groups, strict=True):
+                entity = self._assemble_group(canonical, group)
+                if entity is not None:
+                    yield entity
 
-    def _assemble_group(
-        self, canonical: str, group: list[tuple[str, list[EntityRow]]]
-    ) -> SE | None:
+    def _scan(
+        self, schemata: list[str] | None, external: bool, scope: bytes
+    ) -> Iterator[tuple[str, EntityGroup]]:
+        """Page through the view's clusters, each once, without keeping state."""
+        linker = self.linker
+        start: int | None = 0
+        while start is not None:
+            page, start = self.index.scan(
+                start,
+                schemata,
+                linker._index,
+                isinstance(linker, LiveLinker),
+                external,
+                scope,
+            )
+            yield from page
+
+    def _assemble_group(self, canonical: str, group: EntityGroup) -> SE | None:
         statements = [
             Statement(
                 raw,
@@ -206,6 +117,7 @@ class RedbStore(Store[DS, SE]):
         self, id: str, *, datasets: set[str] | None = None, external: bool = False
     ) -> SE | None:
         """Read all sources by default. Views restrict membership to their scope."""
+        self._check_external(external)
         scope = self.index.scope(list(datasets)) if datasets is not None else None
         return next(self._read([self.linker.get_canonical(id)], external, scope), None)
 
@@ -234,30 +146,13 @@ class RedbView(View[DS, SE]):
             None,
         )
 
-    def _keys(self, *, schema: str | None = None) -> Iterator[str]:
-        start = 0
-        while page := self.store.index.page(start, 512, schema, None):
-            for _, raw in page:
-                yield raw
-            start = page[-1][0] + 1
-
     def _unique(self, ids: Iterable[str]) -> Iterator[str]:
-        # A sparse bitmap avoids retaining all public strings during a scan.
-        pages: dict[int, bytearray] = {}
+        seen: set[str] = set()
         for raw in ids:
             key = self.store.linker.get_canonical(raw)
-            ordinal = self.store.pool.lookup(key)
-            if ordinal is None:
-                continue  # Neither the store nor the linker knows this ID.
-            page, bit = divmod(ordinal, 4096)
-            if page not in pages:
-                pages[page] = bytearray(512)
-            byte, offset = divmod(bit, 8)
-            mask = 1 << offset
-            if pages[page][byte] & mask:
-                continue
-            pages[page][byte] |= mask
-            yield key
+            if key not in seen:
+                seen.add(key)
+                yield key
 
     def get_entities(self, ids: Iterable[str]) -> Generator[SE, None, None]:
         yield from self.store._read(self._unique(ids), self.external, self._scope)
@@ -267,15 +162,15 @@ class RedbView(View[DS, SE]):
         include_schemata: list[Schema] | None = None,
         prefetch_nested: bool = False,
     ) -> Generator[SE, None, None]:
-        if include_schemata is None:
-            yield from self.get_entities(self._keys())
-            return
-        keys = (
-            raw for schema in include_schemata for raw in self._keys(schema=schema.name)
-        )
-        for entity in self.get_entities(keys):
+        names = None
+        if include_schemata is not None:
+            names = [schema.name for schema in include_schemata]
+        for canonical, group in self.store._scan(names, self.external, self._scope):
+            entity = self.store._assemble_group(canonical, group)
+            if entity is None:
+                continue
             # A merged entity can be narrower than the schema of one member.
-            if entity.schema in include_schemata:
+            if include_schemata is None or entity.schema in include_schemata:
                 yield entity
 
     def get_entities_aligned(self, ids: list[str]) -> list[SE | None]:
@@ -292,7 +187,9 @@ class RedbView(View[DS, SE]):
         targets = self.store._sources(id)
         pos = start = 0
         while pos < len(targets):
-            pos, start, owners = self.store.index.owners(targets, pos, start)
+            pos, start, owners = self.store.index.owners(
+                targets, pos, start, self._scope
+            )
             yield from owners
 
     def get_inverted(self, id: str) -> Generator[tuple[Property, SE], None, None]:

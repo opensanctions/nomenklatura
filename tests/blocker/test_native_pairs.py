@@ -8,7 +8,8 @@ from nomenklatura._core import BlockerIndex, PairQueue
 from nomenklatura.blocker import Index
 from nomenklatura.blocker.projection import XrefProjection, terms
 from nomenklatura.resolver import Linker
-from nomenklatura.store.redb import RedbStore, build
+from nomenklatura.store.redb import RedbStore
+from tests.store.util import build
 
 
 def source(tmp_path):
