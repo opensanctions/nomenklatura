@@ -87,9 +87,14 @@ def build_from_relation(
     query. The index rejects a source appearing in two separate groups.
     """
     duck.validate_statement_relation(conn, relation)
-    query = f"SELECT {STMT_COLUMNS} FROM {relation} s"
+    source = relation
     if not grouped_by_entity:
-        query += " ORDER BY entity_id, id"
+        # Copy the rows into one table before sorting. A sort directly over a
+        # view of many files reserves memory per file and fails within seconds
+        # at limits that are ample for the data itself.
+        conn.execute(f"CREATE OR REPLACE TABLE redb_input AS SELECT * FROM {relation}")
+        source = "(SELECT * FROM redb_input ORDER BY entity_id, id)"
+    query = f"SELECT {STMT_COLUMNS} FROM {source} s"
     result = conn.execute(query)
 
     def records() -> Iterator[tuple[str, EntityRow]]:
