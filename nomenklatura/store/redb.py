@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING
 import duckdb
 from followthemoney import DS, SE, Property, Schema, Statement, model, registry
 
-from nomenklatura import duck
+from nomenklatura import duck, settings
 from nomenklatura._core import EntityIndex
 from nomenklatura.resolver import Linker, LiveLinker
 from nomenklatura.store.base import Store, View
@@ -76,11 +76,23 @@ def build_from_files(
 
 
 class RedbStore(Store[DS, SE]):
-    """Reopen a bulk-built store with a live linker or an independent snapshot."""
+    """Reopen a bulk-built store with a live linker or an independent snapshot.
 
-    def __init__(self, dataset: DS, linker: Linker[SE], path: Path):
+    `cache_mb` is the page cache for reads; leave it out to use
+    `NOMENKLATURA_STORE_CACHE`. Raise it for a reader that follows many
+    references, such as an export."""
+
+    def __init__(
+        self,
+        dataset: DS,
+        linker: Linker[SE],
+        path: Path,
+        cache_mb: int | None = None,
+    ):
         super().__init__(dataset, linker)
-        self.index = EntityIndex.open(path)
+        if cache_mb is None:
+            cache_mb = settings.STORE_CACHE
+        self.index = EntityIndex.open(path, cache_mb)
 
     def _check_external(self, external: bool) -> None:
         if external and not self.index.external:

@@ -178,7 +178,8 @@ mod tests {
     fn bounded_lists_score_unopened_terms() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("test.redb");
-        let mut index = BlockerIndex::create(&path, &[("Person".into(), "Person".into())])?;
+        let mut index =
+            BlockerIndex::create(&path, &[("Person".into(), "Person".into())], 64 << 20)?;
         index.add_batch(&[row("z", &["rare", "rare", "common"]), row("a", &["rare"])])?;
         // A failed batch must not leave the first row behind.
         assert!(

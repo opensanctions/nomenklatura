@@ -36,6 +36,10 @@ with make_session() as session:
 
 ::: nomenklatura.store.View
 
+## Settings
+
+- `NOMENKLATURA_STORE_CACHE` — page cache in megabytes for reading a redb store (default `16`). `RedbStore` also takes it as `cache_mb`. This is a cache size, not a memory limit: the process grows by two to three times any increase.
+
 ## Implementations
 
 ::: nomenklatura.store.MemoryStore

@@ -18,6 +18,8 @@ pub(super) const FORWARD: TableDefinition<u32, &[u8]> = TableDefinition::new("fo
 pub(super) const POSTINGS: TableDefinition<u32, &[u8]> = TableDefinition::new("postings");
 pub(super) const TERMS: TableDefinition<(&str, &str), u32> = TableDefinition::new("terms");
 const INVERT: MultimapTableDefinition<u32, u32> = MultimapTableDefinition::new("invert");
+// The staging database lives only for the build.
+const STAGE_CACHE: usize = 64 << 20;
 
 pub(super) fn unpack(data: &[u8]) -> impl Iterator<Item = u32> + '_ {
     data.as_chunks::<4>()
@@ -55,13 +57,16 @@ impl BlockerIndex {
             stats: Counters::new(),
         }
     }
-    pub fn create(path: &Path, compat: &[Key]) -> Result<Self> {
+    /// `cache` is the index's page cache in bytes, for the build and the
+    /// searches that follow it.
+    pub fn create(path: &Path, compat: &[Key], cache: usize) -> Result<Self> {
         std::fs::File::create_new(path)?;
-        let mut builder = Database::builder();
-        builder.set_cache_size(64 << 20);
-        let mut index = Self::new(builder.create(path)?);
+        let db = Database::builder().set_cache_size(cache).create(path)?;
+        let mut index = Self::new(db);
         let dir = tempfile::tempdir_in(path.parent().unwrap_or(Path::new(".")))?;
-        let db = builder.create(dir.path().join("stage.redb"))?;
+        let db = Database::builder()
+            .set_cache_size(STAGE_CACHE)
+            .create(dir.path().join("stage.redb"))?;
         let tx = db.begin_write()?;
         tx.open_table(IDS)?;
         tx.open_table(TERMS)?;
@@ -220,8 +225,8 @@ mod tests {
     fn reject_existing_or_unfinished_index() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("bad.redb");
-        let index = BlockerIndex::create(&path, &[])?;
-        assert!(BlockerIndex::create(&path, &[]).is_err());
+        let index = BlockerIndex::create(&path, &[], STAGE_CACHE)?;
+        assert!(BlockerIndex::create(&path, &[], STAGE_CACHE).is_err());
         assert!(index.stats().is_err());
         Ok(())
     }

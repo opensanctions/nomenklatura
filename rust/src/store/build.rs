@@ -1,6 +1,8 @@
 //! Load statements in the order given, with no sort and no state per entity.
 use super::codec::{Statement, pack_id};
-use super::{CACHE, IDS, INCOMING, LABELS, META, NAMES, RECORDS, SCHEMATA, VERSION, target_key};
+use super::{
+    BUILD_CACHE, IDS, INCOMING, LABELS, META, NAMES, RECORDS, SCHEMATA, VERSION, target_key,
+};
 use crate::identifiers::IdentifierPool;
 use crate::{Result, invalid};
 use redb::{Database, Durability, Table};
@@ -193,7 +195,9 @@ impl Build {
     /// entity IDs.
     pub fn create(path: &Path, references: &[(String, String)], external: bool) -> Result<Self> {
         std::fs::File::create_new(path)?;
-        let db = Database::builder().set_cache_size(CACHE).create(path)?;
+        let db = Database::builder()
+            .set_cache_size(BUILD_CACHE)
+            .create(path)?;
         let mut builder = Builder {
             external,
             ..Default::default()

@@ -17,8 +17,14 @@ impl PyBlockerIndex {
 #[pymethods]
 impl PyBlockerIndex {
     #[staticmethod]
-    fn create(py: Python<'_>, path: PathBuf, compatibility: Vec<Key>) -> PyResult<Self> {
-        py.detach(|| BlockerIndex::create(&path, &compatibility))
+    #[pyo3(signature = (path, compatibility, cache_mb=64))]
+    fn create(
+        py: Python<'_>,
+        path: PathBuf,
+        compatibility: Vec<Key>,
+        cache_mb: usize,
+    ) -> PyResult<Self> {
+        py.detach(|| BlockerIndex::create(&path, &compatibility, cache_mb << 20))
             .map(|i| Self(Some(i)))
             .map_err(index_error)
     }

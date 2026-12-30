@@ -10,6 +10,7 @@ from typing import Generic, TypeVar
 from followthemoney import DS, SE, StatementEntity, model
 from rigour.reset import reset_caches
 
+from nomenklatura import settings
 from nomenklatura._core import BlockerIndex, PairQueue
 from nomenklatura.blocker.projection import XrefProjection
 from nomenklatura.blocker.tokenizer import tokenize_entity
@@ -37,10 +38,14 @@ def rows(
 
 
 class Index(Generic[DS, SE]):
-    """Own a frozen view's temporary index until close()."""
+    """Own a frozen view's temporary index until close().
 
-    def __init__(self, view: View[DS, SE], path: Path):
+    `cache_mb` is the index's page cache, used while it is built and
+    searched; leave it out to use `NOMENKLATURA_BLOCKER_CACHE`."""
+
+    def __init__(self, view: View[DS, SE], path: Path, cache_mb: int | None = None):
         self.consumed = 0
+        self.cache_mb = settings.BLOCKER_CACHE if cache_mb is None else cache_mb
         self.view = view
         self.path = path
         self._work: TemporaryDirectory[str] | None = None
@@ -64,7 +69,7 @@ class Index(Generic[DS, SE]):
         self._work = TemporaryDirectory(dir=self.path)
         try:
             path = Path(self._work.name) / "blocker.redb"
-            self._index = BlockerIndex.create(path, compatibility)
+            self._index = BlockerIndex.create(path, compatibility, self.cache_mb)
             yield self._index
             self._index.finalize()
         except BaseException:

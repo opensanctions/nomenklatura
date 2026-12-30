@@ -61,7 +61,7 @@ impl Fixture {
         let files: Vec<_> = files.iter().map(|(d, rows)| (*d, *d, *rows)).collect();
         build(&path, &files, external)?;
         Ok(Self {
-            index: EntityIndex::open(&path)?,
+            index: EntityIndex::open(&path, BUILD_CACHE)?,
             _dir: dir,
             pool: IdentifierPool::default(),
             clusters: Clusters::default(),
@@ -246,7 +246,13 @@ fn unfinished_or_foreign_file_does_not_open() -> Result<()> {
     let bad: &[Stmt] = &[("", "Company", "name", "A", false)];
     assert!(build(&path, &[("alpha", "alpha", bad)], true).is_err());
     let message = "incomplete or incompatible entity index, rebuild it";
-    assert_eq!(EntityIndex::open(&path).err().unwrap().to_string(), message);
+    assert_eq!(
+        EntityIndex::open(&path, BUILD_CACHE)
+            .err()
+            .unwrap()
+            .to_string(),
+        message
+    );
 
     let path = dir.path().join("foreign.redb");
     let db = redb::Database::create(&path)?;
@@ -255,7 +261,13 @@ fn unfinished_or_foreign_file_does_not_open() -> Result<()> {
     tx.open_table(META)?.insert("complete", 1)?;
     tx.commit()?;
     drop(db);
-    assert_eq!(EntityIndex::open(&path).err().unwrap().to_string(), message);
+    assert_eq!(
+        EntityIndex::open(&path, BUILD_CACHE)
+            .err()
+            .unwrap()
+            .to_string(),
+        message
+    );
     Ok(())
 }
 

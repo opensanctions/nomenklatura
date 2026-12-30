@@ -1,6 +1,5 @@
 from collections.abc import Callable, Iterable
 from os import PathLike
-from pathlib import Path
 
 IndexRow = tuple[str, str, list[tuple[str, str]]]
 
@@ -24,7 +23,9 @@ class BlockerIndex:
 
     @staticmethod
     def create(
-        path: str | PathLike[str], compatibility: list[tuple[str, str]]
+        path: str | PathLike[str],
+        compatibility: list[tuple[str, str]],
+        cache_mb: int = 64,
     ) -> BlockerIndex: ...
     def add_batch(self, rows: list[IndexRow]) -> None: ...
     def finalize(self) -> None: ...
@@ -65,7 +66,7 @@ class EntityIndex:
         feed: Iterable[tuple[str, list[tuple[object, ...]]]],
     ) -> int: ...
     @staticmethod
-    def open(path: str | PathLike[str]) -> EntityIndex: ...
+    def open(path: str | PathLike[str], cache_mb: int = 16) -> EntityIndex: ...
     @property
     def external(self) -> bool: ...
     def scope(self, datasets: list[str]) -> bytes: ...

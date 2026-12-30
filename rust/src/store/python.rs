@@ -71,9 +71,10 @@ impl PyEntityIndex {
     }
 
     #[staticmethod]
-    fn open(py: Python<'_>, path: PathBuf) -> PyResult<Self> {
+    #[pyo3(signature = (path, cache_mb=16))]
+    fn open(py: Python<'_>, path: PathBuf, cache_mb: usize) -> PyResult<Self> {
         let index = py
-            .detach(|| EntityIndex::open(&path))
+            .detach(|| EntityIndex::open(&path, cache_mb << 20))
             .map_err(index_error)?;
         Ok(Self { index: Some(index) })
     }

@@ -31,7 +31,8 @@ const SCHEMATA: TableDefinition<(u32, u32), ()> = TableDefinition::new("schemata
 const LABELS: TableDefinition<u32, &str> = TableDefinition::new("labels");
 const META: TableDefinition<&str, u32> = TableDefinition::new("meta");
 const VERSION: u32 = 4;
-const CACHE: usize = 16 << 20;
+// The build writes its tables in order and gains little from cache.
+const BUILD_CACHE: usize = 16 << 20;
 
 /// Key reverse edges by a fixed hash so that target IDs need no dictionary.
 /// Readers re-check the resolved entity, which makes collisions harmless.

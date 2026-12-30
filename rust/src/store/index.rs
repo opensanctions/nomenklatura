@@ -1,8 +1,8 @@
 //! Read clusters by ID, scan a view once per entity, and follow reverse edges.
 use super::codec::{Row, Statement, label, unpack_id};
 use super::{
-    CACHE, Group, IDS, INCOMING, LABELS, META, NAMES, RECORDS, SCHEMATA, Selection, VERSION,
-    target_key, visible,
+    Group, IDS, INCOMING, LABELS, META, NAMES, RECORDS, SCHEMATA, Selection, VERSION, target_key,
+    visible,
 };
 use crate::identifiers::IdentifierPool;
 use crate::{Result, invalid};
@@ -150,8 +150,9 @@ impl Candidates<'_> {
 
 impl EntityIndex {
     /// Refuse a file whose build did not complete or that has another format.
-    pub fn open(path: &Path) -> Result<Self> {
-        let db = Database::builder().set_cache_size(CACHE).open(path)?;
+    /// `cache` is the page cache in bytes.
+    pub fn open(path: &Path, cache: usize) -> Result<Self> {
+        let db = Database::builder().set_cache_size(cache).open(path)?;
         let tx = db.begin_read()?;
         let stale = || invalid("incomplete or incompatible entity index, rebuild it");
         let meta = match tx.open_table(META) {
