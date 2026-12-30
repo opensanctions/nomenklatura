@@ -184,8 +184,11 @@ pub fn build(
         builder.references.insert(pair);
     }
     for (dataset, source) in files {
+        // Name the file, and keep a missing one distinct from a bad one.
         let located = |e: Box<dyn std::error::Error + Send + Sync>| {
-            invalid(&format!("{}: {e}", source.display()))
+            let kind = e.downcast_ref::<std::io::Error>().map(|io| io.kind());
+            let kind = kind.unwrap_or(std::io::ErrorKind::InvalidData);
+            std::io::Error::new(kind, format!("{}: {e}", source.display()))
         };
         let file = StatementFile::open(source).map_err(located)?;
         let label = builder.label(dataset)?;
