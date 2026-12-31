@@ -43,7 +43,7 @@ def rows(
                 values = [
                     (p.name, v) for p, v in entity.itervalues() if p.name in props
                 ]
-                yield entity.id, entity.schema.name, values
+                yield entity.id, entity.schema.name, values, entity.external
 
 
 class Index(Generic[DS, SE]):
@@ -193,7 +193,8 @@ class Index(Generic[DS, SE]):
         """Read from the current graph at each yield, in frozen blocker order.
 
         Pairs the graph has already merged or judged are left out of the
-        queue, and with `skip_qids` so are pairs of two Wikidata items.
+        queue, as are pairs of two external entities, and with `skip_qids`
+        so are pairs of two Wikidata items.
         """
         graph = linker if linker is not None else self.view.store.linker
         queue = self._queue(max_pairs, graph, skip_qids)
@@ -244,7 +245,7 @@ class Index(Generic[DS, SE]):
         """Include empty groups so confirmed matches survive failed discovery."""
         for batch in batched(rows(entities, self._projection.fields), 128):
             results = self._reader.search_batch(list(batch))
-            for (sid, _, _), matches in zip(batch, results, strict=True):
+            for (sid, *_), matches in zip(batch, results, strict=True):
                 yield (
                     Identifier.get(sid),
                     [(Identifier.get(tid), score) for tid, score in matches],

@@ -5,7 +5,7 @@
 //! read back from disk as it is consumed, so its length costs disk only.
 //! Memory is one sort buffer, 40 bytes per entity, four bytes per posting
 //! of a list too long to pair up, and the judged pairs of clusters.
-use super::index::{DOCS, FORWARD, IDS, IN_RANGE, POSTINGS, QID, idf, unpack, vector};
+use super::index::{DOCS, EXTERNAL, FORWARD, IDS, IN_RANGE, POSTINGS, QID, idf, unpack, vector};
 use super::ranking::{Weight, category, queue_score, score};
 use super::runs::{Merge, Sorter};
 use super::{BlockerIndex, Counters};
@@ -60,10 +60,10 @@ impl BlockerIndex {
     /// entities carry as the index's posting budget. It is scored on every
     /// term it shares, as a search scores it, and returned with its
     /// `queue_score`. A pair that could not be suggested is not written
-    /// out at all: one of schemas that cannot match, one outside the range
-    /// given at creation and, with `skip_qids`, one of two Wikidata items.
-    /// A pair the linker has already merged or judged is dropped before it
-    /// is ranked.
+    /// out at all: one of schemas that cannot match, one of two external
+    /// entities, one outside the range given at creation and, with
+    /// `skip_qids`, one of two Wikidata items. A pair the linker has
+    /// already merged or judged is dropped before it is ranked.
     ///
     /// With `neighbours`, a pair is passed over once either of its entities
     /// has been returned in that many pairs. `memory` is the size in bytes
@@ -113,6 +113,7 @@ impl BlockerIndex {
                 && b.mass > 0.0
                 && compatible[a.schema as usize * schemas + b.schema as usize]
                 && (a.flags | b.flags) & IN_RANGE != 0
+                && a.flags & b.flags & EXTERNAL == 0
                 && !(skip_qids && a.flags & b.flags & QID != 0)
         };
         let prepared = started.elapsed();
@@ -300,7 +301,7 @@ mod tests {
 
     fn row(id: &str, schema: &str, codes: &[&str]) -> Entity {
         let values = codes.iter().map(|c| ("code".into(), c.to_string()));
-        (id.into(), schema.into(), values.collect())
+        (id.into(), schema.into(), values.collect(), false)
     }
 
     /// Persons and companies that match their own kind, read as names,
@@ -405,7 +406,7 @@ mod tests {
                     format!("e{i:02}")
                 };
                 let schema = if i % 4 == 0 { "Company" } else { "Person" };
-                (id, schema.into(), values)
+                (id, schema.into(), values, false)
             })
             .collect()
     }
@@ -426,7 +427,7 @@ mod tests {
             let searched = index.search_batch(&rows).unwrap();
             let stream = stream(index, Options::default());
             let mut found = 0;
-            for ((id, _, _), matches) in rows.iter().zip(searched) {
+            for ((id, ..), matches) in rows.iter().zip(searched) {
                 for (other, score) in matches {
                     let expected = queue_score(score, (own[id], own[&other]));
                     let pair = (id.max(&other), id.min(&other));
@@ -523,6 +524,30 @@ mod tests {
             };
             let found = stream(index(&dir, &rows, None, 150), options);
             assert_eq!(ids(&found), expected);
+        }
+    }
+
+    #[test]
+    fn stream_leaves_out_pairs_of_two_external_entities() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut rows = [
+            row("a", "Person", &["one"]),
+            row("b", "Person", &["one"]),
+            row("c", "Person", &["one"]),
+            row("d", "Person", &["two"]),
+        ];
+        let all = vec![("b", "a"), ("c", "a"), ("c", "b")];
+        for (external, expected) in [
+            (vec![], all.clone()),
+            (vec![0], all),
+            (vec![0, 1], vec![("c", "a"), ("c", "b")]),
+            (vec![0, 1, 2], vec![]),
+        ] {
+            for (at, row) in rows.iter_mut().enumerate() {
+                row.3 = external.contains(&at);
+            }
+            let found = stream(index(&dir, &rows, None, 150), Options::default());
+            assert_eq!(ids(&found), expected, "{external:?}");
         }
     }
 

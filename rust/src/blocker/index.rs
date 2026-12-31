@@ -18,6 +18,8 @@ pub(super) const DOCS: TableDefinition<u32, Doc> = TableDefinition::new("docs");
 pub(super) const QID: u8 = 1;
 /// The entity's schema is one that suggested pairs must involve.
 pub(super) const IN_RANGE: u8 = 2;
+/// The entity consists of external statements only.
+pub(super) const EXTERNAL: u8 = 4;
 /// A document's terms in term order, each with its document frequency.
 pub(super) const FORWARD: TableDefinition<u32, &[u8]> = TableDefinition::new("forward");
 /// The documents that carry a term, in document order.
@@ -162,7 +164,7 @@ impl BlockerIndex {
         {
             let mut ids = tx.open_table(IDS)?;
             let mut docs = tx.open_table(DOCS)?;
-            for (next, (id, schema, values)) in (ids.len()?..).zip(rows) {
+            for (next, (id, schema, values, external)) in (ids.len()?..).zip(rows) {
                 let sid = *self
                     .schemas
                     .get(schema)
@@ -177,6 +179,9 @@ impl BlockerIndex {
                 }
                 if self.range.as_ref().is_none_or(|range| range.contains(&sid)) {
                     flags |= IN_RANGE;
+                }
+                if *external {
+                    flags |= EXTERNAL;
                 }
                 docs.insert(doc, (id.as_str(), sid, flags, 0.0, 0.0))?;
                 postings.extend(self.terms(schema, values).into_iter().map(|t| (t, doc)));
@@ -347,7 +352,7 @@ mod tests {
                 let name = format!("{} {}", given[i % 7], family[(i / 7) % 5]);
                 let born = format!("19{:02}-01-{:02}", i % 60, 1 + i % 28);
                 let values = vec![("name".into(), name), ("born".into(), born)];
-                (format!("e{i:03}"), "Person".into(), values)
+                (format!("e{i:03}"), "Person".into(), values, false)
             })
             .collect();
         let props = [

@@ -46,6 +46,7 @@ The queue can be as long as the scope's short lists make it: `pairs` and `xref` 
 A pair that could not become a suggestion takes no place in the queue. These are never written out:
 
 - pairs of schemata that cannot match;
+- pairs of two entities that consist of external statements only: two unverified suggestions have nothing to anchor to each other;
 - pairs in which neither entity is of the `range` schema, when xref is given one;
 - pairs of two Wikidata items, when the caller asks for it, as `xref` does.
 

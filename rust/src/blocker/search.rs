@@ -67,7 +67,7 @@ impl BlockerIndex {
         let tables = self.tables()?;
         let mut work = Work::default();
         let mut output = Vec::with_capacity(subjects.len());
-        for (id, schema, values) in subjects {
+        for (id, schema, values, _) in subjects {
             let sid = *self
                 .schemas
                 .get(schema)
@@ -182,7 +182,7 @@ mod tests {
 
     fn row(id: &str, schema: &str, codes: &[&str]) -> Entity {
         let values = codes.iter().map(|c| ("code".into(), c.to_string()));
-        (id.into(), schema.into(), values.collect())
+        (id.into(), schema.into(), values.collect(), false)
     }
 
     #[test]

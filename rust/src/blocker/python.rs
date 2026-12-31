@@ -9,6 +9,22 @@ use pyo3::prelude::*;
 use std::collections::HashMap;
 use std::path::PathBuf;
 
+/// An entity as Python passes it: the flag that says it is external may be
+/// left out, as for the subject of a search, and is then not set.
+#[derive(FromPyObject)]
+pub(crate) enum Row {
+    Flagged(String, String, Vec<Key>, bool),
+    Plain(String, String, Vec<Key>),
+}
+
+fn entities(rows: Vec<Row>) -> Vec<Entity> {
+    let entity = |row| match row {
+        Row::Flagged(id, schema, values, external) => (id, schema, values, external),
+        Row::Plain(id, schema, values) => (id, schema, values, false),
+    };
+    rows.into_iter().map(entity).collect()
+}
+
 #[pyclass(name = "BlockerIndex", module = "nomenklatura._core")]
 pub(crate) struct PyBlockerIndex(Option<BlockerIndex>);
 impl PyBlockerIndex {
@@ -55,8 +71,9 @@ impl PyBlockerIndex {
         .map(|i| Self(Some(i)))
         .map_err(index_error)
     }
-    fn add_batch(&mut self, py: Python<'_>, rows: Vec<Entity>) -> PyResult<()> {
+    fn add_batch(&mut self, py: Python<'_>, rows: Vec<Row>) -> PyResult<()> {
         let i = self.inner()?;
+        let rows = entities(rows);
         py.detach(|| i.add_batch(&rows)).map_err(index_error)
     }
     fn finalize(&mut self, py: Python<'_>) -> PyResult<()> {
@@ -70,8 +87,9 @@ impl PyBlockerIndex {
     fn stats(&mut self) -> PyResult<HashMap<&'static str, u64>> {
         self.inner()?.stats().map_err(index_error)
     }
-    fn search_batch(&mut self, py: Python<'_>, subjects: Vec<Entity>) -> PyResult<Vec<Matches>> {
+    fn search_batch(&mut self, py: Python<'_>, subjects: Vec<Row>) -> PyResult<Vec<Matches>> {
         let index = self.inner()?;
+        let subjects = entities(subjects);
         py.detach(|| index.search_batch(&subjects))
             .map_err(index_error)
     }

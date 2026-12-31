@@ -1,7 +1,11 @@
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Sequence
 from os import PathLike
 
-IndexRow = tuple[str, str, list[tuple[str, str]]]
+# ID, schema and property values, then whether the entity is external.
+IndexRow = (
+    tuple[str, str, list[tuple[str, str]]]
+    | tuple[str, str, list[tuple[str, str]], bool]
+)
 
 class PairQueue:
     def __init__(self, pairs: list[tuple[str, str, float]]) -> None: ...
@@ -21,7 +25,11 @@ class PairQueue:
     def close(self) -> None: ...
 
 class BlockerIndex:
-    """Immutable rare-first index. Each row is an ID, schema and property values."""
+    """Immutable rare-first index.
+
+    A row may end with a flag saying the entity consists of external
+    statements only; without it, it does not.
+    """
 
     @staticmethod
     def create(
@@ -32,12 +40,12 @@ class BlockerIndex:
         range: list[str] | None = None,
         posting_budget: int | None = None,
     ) -> BlockerIndex: ...
-    def add_batch(self, rows: list[IndexRow]) -> None: ...
+    def add_batch(self, rows: Sequence[IndexRow]) -> None: ...
     def finalize(self) -> None: ...
     def ids(self, start: int, count: int) -> list[str]: ...
     def stats(self) -> dict[str, int]: ...
     def search_batch(
-        self, subjects: list[IndexRow]
+        self, subjects: Sequence[IndexRow]
     ) -> list[list[tuple[str, float]]]: ...
     def queue(
         self,

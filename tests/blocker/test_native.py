@@ -156,7 +156,8 @@ def test_queue_holds_the_first_pairs_in_id_order_among_equals(
     tmp_path: Path, max_pairs, reverse
 ):
     rows = [
-        (key, "Person", [("code", "shared" if key != "d" else "other")]) for key in "abcd"
+        (key, "Person", [("code", "shared" if key != "d" else "other")])
+        for key in "abcd"
     ]
     with closing(create(tmp_path / "union.redb", "Person")) as index:
         index.add_batch(rows[::-1] if reverse else rows)
@@ -165,6 +166,20 @@ def test_queue_holds_the_first_pairs_in_id_order_among_equals(
     expected = [("b", "a"), ("c", "a"), ("c", "b")]
     assert [pair[:2] for pair in found] == expected[:max_pairs]
     assert len({score for _, _, score in found}) <= 1
+
+
+def test_queue_leaves_out_pairs_of_two_external_entities(tmp_path: Path):
+    rows = [
+        ("ext1", "Person", [("code", "same")], True),
+        ("ext2", "Person", [("code", "same")], True),
+        ("int", "Person", [("code", "same")], False),
+        ("other", "Person", [("code", "other")]),
+    ]
+    with closing(create(tmp_path / "external.redb", "Person")) as index:
+        index.add_batch(rows)
+        index.finalize()
+        found = [pair[:2] for pair in queue(index, 10)]
+    assert found == [("int", "ext1"), ("int", "ext2")]
 
 
 @pytest.mark.parametrize(("limit", "pairs"), [(None, 10), (1, 2), (2, 4), ("2", 4)])
