@@ -5,7 +5,6 @@ pub(crate) mod python;
 use crate::Result;
 use crate::linker::{Decision, Judgements};
 use crate::store::{EntityIndex, Group, Selection};
-use std::collections::HashMap;
 
 pub type Pair = (String, String, f64);
 pub type ResolvedPair = (String, Group, String, Group, f64);
@@ -13,24 +12,18 @@ pub type ResolvedPair = (String, Group, String, Group, f64);
 pub struct PairQueue {
     pairs: Box<dyn Iterator<Item = Result<Pair>> + Send + Sync>,
     consumed: usize,
-    /// What producing the queue took, if its source keeps count.
-    pub stats: HashMap<&'static str, u64>,
 }
 
 impl PairQueue {
     pub fn new(pairs: Vec<Pair>) -> Self {
-        Self::lazy(pairs.into_iter().map(Ok), HashMap::new())
+        Self::lazy(pairs.into_iter().map(Ok))
     }
 
     /// Read pairs from a source as they are consumed.
-    pub fn lazy(
-        pairs: impl Iterator<Item = Result<Pair>> + Send + Sync + 'static,
-        stats: HashMap<&'static str, u64>,
-    ) -> Self {
+    pub fn lazy(pairs: impl Iterator<Item = Result<Pair>> + Send + Sync + 'static) -> Self {
         Self {
             pairs: Box::new(pairs),
             consumed: 0,
-            stats,
         }
     }
 

@@ -5,17 +5,16 @@
 //! read back from disk as it is consumed, so its length costs disk only.
 //! Memory is one sort buffer, 40 bytes per entity, four bytes per posting
 //! of a list too long to pair up, and the judged pairs of clusters.
+use super::BlockerIndex;
 use super::index::{DOCS, EXTERNAL, FORWARD, IDS, IN_RANGE, POSTINGS, QID, idf, unpack, vector};
 use super::ranking::{Weight, category, queue_score, score};
 use super::runs::{Merge, Sorter};
-use super::{BlockerIndex, Counters};
 use crate::linker::Judgements;
 use crate::store::Selection;
 use crate::xref::Pair;
 use crate::{Result, invalid};
 use redb::{ReadableDatabase, ReadableTable};
 use std::collections::VecDeque;
-use std::time::Instant;
 
 /// The longest posting list a record can describe: a list's length shares
 /// sixteen bits with the two that tell its kind of term.
@@ -50,7 +49,6 @@ pub struct PairStream {
     limit: Option<u16>,
     taken: Vec<u16>,
     ready: VecDeque<Pair>,
-    pub stats: Counters,
 }
 
 impl BlockerIndex {
@@ -80,7 +78,6 @@ impl BlockerIndex {
         if self.budget > LONGEST_LIST {
             return Err(invalid("posting budget too large for a pair stream").into());
         }
-        let started = Instant::now();
         let n = usize::try_from(self.entities)?;
         let tx = self.db.begin_read()?;
         let mut places = vec![0u32; n];
@@ -116,12 +113,10 @@ impl BlockerIndex {
                 && a.flags & b.flags & EXTERNAL == 0
                 && !(skip_qids && a.flags & b.flags & QID != 0)
         };
-        let prepared = started.elapsed();
 
         // One record per pair of each short list: the pair, then the kind
         // and length of the list, which is all the score needs of a term.
         let mut shared: Sorter<(u32, u32, u16)> = Sorter::new(&self.scratch, memory);
-        let mut records = 0u64;
         let mut list = Vec::new();
         // The terms of lists over the budget, in term order.
         let mut long: Vec<(u64, Weight)> = Vec::new();
@@ -145,7 +140,6 @@ impl BlockerIndex {
                 for &b in &list[i + 1..] {
                     if possible(&entries[a as usize], &entries[b as usize]) {
                         shared.push((a, b, term))?;
-                        records += 1;
                     }
                 }
             }
@@ -171,17 +165,14 @@ impl BlockerIndex {
         };
         drop(tx);
         drop(places);
-        let emitted = started.elapsed();
 
         let idfs: Vec<f64> = (0..=self.budget)
             .map(|df| idf(self.entities, df.max(1) as u32))
             .collect();
         let judged = decisions.between(selection.clusters);
         let mut ranked: Sorter<(u64, u32, u32)> = Sorter::new(&self.scratch, memory);
-        let (mut pairs, mut kept) = (0u64, 0u64);
         let mut hits = Vec::new();
         let mut merged = shared.merge()?.peekable();
-        let sorted = started.elapsed();
         while let Some(record) = merged.next() {
             let (a, b, term) = record?;
             let df = u32::from(term) & LONGEST_LIST as u32;
@@ -193,7 +184,6 @@ impl BlockerIndex {
             if matches!(merged.peek(), Some(Ok((x, y, _))) if (*x, *y) == (a, b)) {
                 continue;
             }
-            pairs += 1;
             let (left, right) = (&entries[a as usize], &entries[b as usize]);
             let clusters = (left.cluster, right.cluster);
             let decided = left.cluster != UNLINKED
@@ -212,26 +202,11 @@ impl BlockerIndex {
                 let score = score(common, left.mass * right.mass, &mut hits);
                 let score = queue_score(score, (left.own, right.own));
                 ranked.push((!score.to_bits(), b, a))?;
-                kept += 1;
             }
             hits.clear();
         }
         drop(merged);
-        let scored = started.elapsed();
         let ranked = ranked.merge()?;
-        let millis = |d: std::time::Duration| d.as_millis() as u64;
-        let mut stats = self.stats.clone();
-        stats.extend([
-            ("stream_records", records),
-            ("stream_pairs", pairs),
-            ("stream_kept", kept),
-            ("stream_long_postings", carried.len() as u64),
-            ("stream_prepare_ms", millis(prepared)),
-            ("stream_emit_ms", millis(emitted - prepared)),
-            ("stream_sort_ms", millis(sorted - emitted)),
-            ("stream_score_ms", millis(scored - sorted)),
-            ("stream_rank_ms", millis(started.elapsed() - scored)),
-        ]);
         Ok(PairStream {
             index: self,
             ranked,
@@ -239,7 +214,6 @@ impl BlockerIndex {
             limit: neighbours,
             taken: vec![0; if neighbours.is_some() { n } else { 0 }],
             ready: VecDeque::new(),
-            stats,
         })
     }
 }

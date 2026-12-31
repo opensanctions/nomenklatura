@@ -28,10 +28,6 @@ impl PyPairQueue {
         py.detach(|| self.0.next_pair()).map_err(index_error)
     }
 
-    fn stats(&self) -> HashMap<&'static str, u64> {
-        self.0.stats.clone()
-    }
-
     fn close(&mut self, py: Python<'_>) {
         py.detach(|| self.0.close());
     }

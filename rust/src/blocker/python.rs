@@ -126,8 +126,7 @@ impl PyBlockerIndex {
                 index.pair_stream(&selection, decisions, skip_qids, neighbours, sort_mb << 20)
             })
             .map_err(index_error)?;
-        let stats = pairs.stats.clone();
-        Ok(PyPairQueue(PairQueue::lazy(pairs.take(max_pairs), stats)))
+        Ok(PyPairQueue(PairQueue::lazy(pairs.take(max_pairs))))
     }
     fn close(&mut self, py: Python<'_>) {
         let index = self.0.take();

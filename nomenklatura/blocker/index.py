@@ -77,7 +77,6 @@ class Index(Generic[DS, SE]):
         neighbours = (options or {}).get("neighbour_limit")
         self.neighbour_limit = None if neighbours is None else int(neighbours)
         self.sort_mb = int((options or {}).get("sort_mb", 256))
-        self.queue_stats: dict[str, int] = {}
         self.consumed = 0
         self.cache_mb = settings.BLOCKER_CACHE if cache_mb is None else cache_mb
         self.view = view
@@ -170,7 +169,7 @@ class Index(Generic[DS, SE]):
     def _queue(self, max_pairs: int, graph: Linker[SE], skip_qids: bool) -> PairQueue:
         try:
             live = isinstance(graph, LiveLinker)
-            queue = self._reader.queue(
+            return self._reader.queue(
                 max_pairs,
                 graph._index,
                 live,
@@ -178,8 +177,6 @@ class Index(Generic[DS, SE]):
                 self.neighbour_limit,
                 self.sort_mb,
             )
-            self.queue_stats = queue.stats()
-            return queue
         finally:
             reset_caches()
 
