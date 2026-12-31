@@ -2,6 +2,7 @@ use super::{BlockerIndex, Entity, Fields, Key, Kind, Matches};
 use crate::linker::python::ClusterIndex;
 use crate::python::index_error;
 use crate::store::Selection;
+use crate::xref::PairQueue;
 use crate::xref::python::PyPairQueue;
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
@@ -74,7 +75,11 @@ impl PyBlockerIndex {
         py.detach(|| index.search_batch(&subjects))
             .map_err(index_error)
     }
-    #[pyo3(signature=(max_pairs, linker, live, skip_qids=false))]
+    /// Turn the index into its queue of pairs, which is read from disk as it
+    /// is consumed. The queue takes the index with it, so this object is
+    /// closed from then on. `neighbours` is the most pairs any one entity
+    /// may appear in, and `sort_mb` the memory pairs are sorted in.
+    #[pyo3(signature=(max_pairs, linker, live, skip_qids=false, neighbours=None, sort_mb=256))]
     fn queue(
         &mut self,
         py: Python<'_>,
@@ -82,8 +87,10 @@ impl PyBlockerIndex {
         linker: &ClusterIndex,
         live: bool,
         skip_qids: bool,
+        neighbours: Option<u16>,
+        sort_mb: usize,
     ) -> PyResult<PyPairQueue> {
-        let index = self.inner()?;
+        self.inner()?.stats().map_err(index_error)?;
         let pool = linker.pool.try_borrow(py)?;
         // Only the linker's state is consulted; the view's filters were
         // applied when the index was built.
@@ -95,10 +102,14 @@ impl PyBlockerIndex {
             external: true,
         };
         let decisions = &linker.decisions;
+        let index = self.0.take().unwrap();
         let pairs = py
-            .detach(|| index.top_pairs(max_pairs, &selection, decisions, skip_qids))
+            .detach(|| {
+                index.pair_stream(&selection, decisions, skip_qids, neighbours, sort_mb << 20)
+            })
             .map_err(index_error)?;
-        Ok(PyPairQueue::new(pairs))
+        let stats = pairs.stats.clone();
+        Ok(PyPairQueue(PairQueue::lazy(pairs.take(max_pairs), stats)))
     }
     fn close(&mut self, py: Python<'_>) {
         let index = self.0.take();

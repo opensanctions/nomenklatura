@@ -3,13 +3,11 @@
 use super::ranking::{Weight, evidence};
 use super::runs::Sorter;
 use super::terms::terms;
-use super::{Entity, Fields, Key};
+use super::{Counters, Entity, Fields, Key};
 use crate::{Result, invalid};
 use redb::{Database, ReadableDatabase, ReadableTable, ReadableTableMetadata, TableDefinition};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-
-type Counters = HashMap<&'static str, u64>;
 
 pub(super) const IDS: TableDefinition<&str, u32> = TableDefinition::new("ids");
 /// Entity ID, schema, flags, the summed idf of the document's terms and the
@@ -55,14 +53,15 @@ pub struct BlockerIndex {
     /// Postings as (term, document), until the index is finalized.
     stage: Option<Sorter<(u64, u32)>>,
     buffer: usize,
-    scratch: PathBuf,
+    pub(super) scratch: PathBuf,
     pub(super) schemas: HashMap<String, u32>,
     fields: Fields,
     pub(super) compatible: HashSet<(u32, u32)>,
     /// Schemas of which a pair needs at least one; any pair if not given.
     range: Option<HashSet<u32>>,
-    /// Postings a query may read, rarest terms first. A term whose list
-    /// does not fit in what is left ends the search.
+    /// Postings a query may read, rarest terms first: a term whose list
+    /// does not fit in what is left ends the search. For the queue of
+    /// pairs, the longest list whose entities are paired up.
     pub(super) budget: usize,
     pub(super) entities: u64,
     pub(super) stats: Counters,
@@ -73,7 +72,8 @@ impl BlockerIndex {
     /// schema pairs that may match and `fields` selects the properties read.
     /// With a `range`, cross-referencing only pairs entities of which at
     /// least one has a schema in it. `budget` is the number of postings
-    /// each search may read, the main lever on its cost and its recall.
+    /// each search may read and the longest list the queue of pairs is
+    /// made from, the main lever on cost and recall.
     /// `cache` is the index's page cache in bytes, for the build and the
     /// searches that follow it.
     pub fn create(

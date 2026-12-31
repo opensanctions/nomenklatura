@@ -45,6 +45,40 @@ impl Record for (u32, u64, u32) {
     }
 }
 
+/// A pair of documents, then the kind and length of a posting list both are in.
+impl Record for (u32, u32, u16) {
+    const SIZE: usize = 10;
+    fn encode(&self, out: &mut [u8]) {
+        out[..4].copy_from_slice(&self.0.to_le_bytes());
+        out[4..8].copy_from_slice(&self.1.to_le_bytes());
+        out[8..].copy_from_slice(&self.2.to_le_bytes());
+    }
+    fn decode(bytes: &[u8]) -> Self {
+        (
+            u32::from_le_bytes(bytes[..4].try_into().unwrap()),
+            u32::from_le_bytes(bytes[4..8].try_into().unwrap()),
+            u16::from_le_bytes(bytes[8..].try_into().unwrap()),
+        )
+    }
+}
+
+/// A rank and the pair of documents that has it.
+impl Record for (u64, u32, u32) {
+    const SIZE: usize = 16;
+    fn encode(&self, out: &mut [u8]) {
+        out[..8].copy_from_slice(&self.0.to_le_bytes());
+        out[8..12].copy_from_slice(&self.1.to_le_bytes());
+        out[12..].copy_from_slice(&self.2.to_le_bytes());
+    }
+    fn decode(bytes: &[u8]) -> Self {
+        (
+            u64::from_le_bytes(bytes[..8].try_into().unwrap()),
+            u32::from_le_bytes(bytes[8..12].try_into().unwrap()),
+            u32::from_le_bytes(bytes[12..].try_into().unwrap()),
+        )
+    }
+}
+
 /// Collects records in a buffer of fixed size and writes it out as a sorted
 /// run whenever it is full, so memory does not grow with the input.
 pub(super) struct Sorter<R> {
@@ -174,5 +208,11 @@ mod tests {
         let entry = (u32::MAX - 1, 3 << 62 | 9, 77);
         entry.encode(&mut bytes);
         assert_eq!(<(u32, u64, u32)>::decode(&bytes), entry);
+        let shared = (u32::MAX - 3, 11, u16::MAX - 2);
+        shared.encode(&mut bytes[..10]);
+        assert_eq!(<(u32, u32, u16)>::decode(&bytes[..10]), shared);
+        let ranked = (u64::MAX - 9, u32::MAX - 4, 13);
+        ranked.encode(&mut bytes);
+        assert_eq!(<(u64, u32, u32)>::decode(&bytes), ranked);
     }
 }

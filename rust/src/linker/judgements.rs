@@ -2,7 +2,7 @@
 //! Unioning positive clusters therefore never rewrites blocking edges.
 use super::Clusters;
 use crate::identifiers::{EntityId, IdentifierPool};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Decision {
@@ -81,6 +81,17 @@ impl Judgements {
         {
             self.blockers.remove(&pair(a, b));
         }
+    }
+
+    /// List the pairs of clusters with a judgement between them, each as
+    /// its two representatives, smaller first. Use it to test many pairs
+    /// against a linker that does not change meanwhile.
+    pub(crate) fn between(&self, clusters: &Clusters) -> HashSet<(u32, u32)> {
+        let judged = self.blockers.keys().map(|&(a, b)| {
+            let (a, b) = pair(clusters.representative(a), clusters.representative(b));
+            (a.0, b.0)
+        });
+        judged.collect()
     }
 
     pub fn get(

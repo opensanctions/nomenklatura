@@ -52,10 +52,17 @@ class Index(Generic[DS, SE]):
     `cache_mb` is the index's page cache, used while it is built and
     searched; leave it out to use `NOMENKLATURA_BLOCKER_CACHE`.
 
-    The `posting_budget` option sets how many postings each search may read,
-    rarest terms first. It is the main lever on runtime: a larger budget
-    reaches candidates that only share more common terms, at a cost that
-    grows with it.
+    Options:
+
+    - `posting_budget`: the longest list of entities sharing a term that is
+      read, 150 if not given. `pairs` pairs up the entities of every list up
+      to that length; a search reads lists, rarest first, until that many
+      entities have been read. A larger budget reaches candidates that only
+      share more common terms, at a cost that grows with it.
+    - `neighbour_limit`: the most pairs `pairs` returns for any one entity.
+      Not limited if not given.
+    - `sort_mb`: the memory `pairs` may use to sort pairs, 256 if not given.
+      The pairs themselves are held in the index's directory until read.
     """
 
     def __init__(
@@ -67,6 +74,10 @@ class Index(Generic[DS, SE]):
     ):
         budget = (options or {}).get("posting_budget")
         self.posting_budget = None if budget is None else int(budget)
+        neighbours = (options or {}).get("neighbour_limit")
+        self.neighbour_limit = None if neighbours is None else int(neighbours)
+        self.sort_mb = int((options or {}).get("sort_mb", 256))
+        self.queue_stats: dict[str, int] = {}
         self.consumed = 0
         self.cache_mb = settings.BLOCKER_CACHE if cache_mb is None else cache_mb
         self.view = view
@@ -159,9 +170,17 @@ class Index(Generic[DS, SE]):
     def _queue(self, max_pairs: int, graph: Linker[SE], skip_qids: bool) -> PairQueue:
         try:
             live = isinstance(graph, LiveLinker)
-            return self._reader.queue(max_pairs, graph._index, live, skip_qids)
+            queue = self._reader.queue(
+                max_pairs,
+                graph._index,
+                live,
+                skip_qids,
+                self.neighbour_limit,
+                self.sort_mb,
+            )
+            self.queue_stats = queue.stats()
+            return queue
         finally:
-            self.close()
             reset_caches()
 
     def pairs(
@@ -178,7 +197,11 @@ class Index(Generic[DS, SE]):
         """
         graph = linker if linker is not None else self.view.store.linker
         queue = self._queue(max_pairs, graph, skip_qids)
-        yield from self._resolve(queue, linker)
+        try:
+            yield from self._resolve(queue, linker)
+        finally:
+            queue.close()
+            self.close()
 
     def _resolve(
         self, queue: PairQueue, linker: LiveLinker[SE] | None = None

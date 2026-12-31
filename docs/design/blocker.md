@@ -86,9 +86,10 @@ is built once from the view, including external statements. The result is a
 single queue of the best pairs across the whole scope, bounded to a multiple
 of the number of suggestions wanted.
 
-The queue is frozen once chosen, and the index is released before scoring
-starts. The linker, the live view of the [resolver](resolver.md), is not
-frozen: merges decided during the run change the
+The queue is frozen once chosen. It is kept on disk and read as scoring
+proceeds, so that its length weighs on neither memory nor the time before
+the first pair is scored. The linker, the live view of the
+[resolver](resolver.md), is not frozen: merges decided during the run change the
 clusters, so each pair is read against the current state, and pairs that have
 been decided or have collapsed into one cluster are skipped.
 
@@ -134,7 +135,7 @@ Recall is currently given up in these places, each for a resource reason:
 | Loss | What is missed | What it saves |
 |---|---|---|
 | Frequent terms do not retrieve | pairs that share only common terms, such as a common name and a birth date | the join over long posting lists |
-| Shortlist cap per entity | counterparts beyond the cap for an entity with many plausible ones | memory and matcher calls per entity |
+| Shortlist cap per entity, in enrichment and optionally in cross-referencing | counterparts beyond the cap for an entity with many plausible ones | memory and matcher calls per entity |
 | Queue cap per run | everything ranked below the cap, until a later run | holding and scoring an unbounded queue |
 
 ## Resources
@@ -228,8 +229,8 @@ and are evidence for the forces, not a benchmark.
   enough.
 - **Disk is available and temporary.** Staging on disk during a build, and
   discarding it afterwards, is the cheap resource.
-- **Release early.** Once a pair queue is chosen the index is no longer
-  needed, and scoring is the longest phase of a run.
+- **Release early.** What was held in memory to choose a pair queue is not
+  needed to read it, and scoring is the longest phase of a run.
 
 ## Lifecycle
 

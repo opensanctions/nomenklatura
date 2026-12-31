@@ -40,7 +40,13 @@ class BlockerIndex:
         self, subjects: list[IndexRow]
     ) -> list[list[tuple[str, float]]]: ...
     def queue(
-        self, max_pairs: int, linker: ClusterIndex, live: bool, skip_qids: bool = False
+        self,
+        max_pairs: int,
+        linker: ClusterIndex,
+        live: bool,
+        skip_qids: bool = False,
+        neighbours: int | None = None,
+        sort_mb: int = 256,
     ) -> PairQueue: ...
     def close(self) -> None: ...
 

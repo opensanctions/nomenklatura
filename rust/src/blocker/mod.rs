@@ -5,9 +5,11 @@ pub(crate) mod python;
 mod ranking;
 mod runs;
 mod search;
+mod stream;
 mod terms;
 
 pub use index::{BlockerIndex, DEFAULT_POSTING_BUDGET};
+pub use stream::{LONGEST_LIST, PairStream};
 pub use terms::Kind;
 
 pub type Key = (String, String);
@@ -16,3 +18,4 @@ pub type Entity = (String, String, Vec<Key>);
 /// The properties that yield terms, and how each is read, per schema.
 pub type Fields = std::collections::HashMap<String, std::collections::HashMap<String, Kind>>;
 pub type Matches = Vec<(String, f64)>;
+pub(crate) type Counters = std::collections::HashMap<&'static str, u64>;

@@ -31,30 +31,46 @@ The redb index used by xref and local enrichment has its own setting:
 
 - `NOMENKLATURA_BLOCKER_CACHE` — page cache in megabytes for the index, while it is built and searched (default `64`). `Index` also takes it as `cache_mb`. This is a cache size, not a memory limit: the process grows by two to three times any increase.
 
-## Retrieval
+## Shortlists
 
-Each entity's shortlist is found by reading the posting lists of its rarest terms first, until a budget of postings is used: a term whose list no longer fits in what is left ends the search. The budget is 150 unless the `posting_budget` option of the index says otherwise (`xref` takes it in `blocker_options`). It is the main lever on runtime; a larger budget reaches candidates that only share more common terms. A term is rarer the fewer entities carry it; for an entity that is not itself in the index, as in enrichment, that count is the length of the term's list. The entities found are scored on all the terms they share with the query, and the best 50 of compatible schema are kept. Cross-referencing combines the shortlists of all entities into one queue of the best pairs.
+For enrichment, each subject gets a shortlist of the indexed entities that share terms with it. The posting lists of its rarest terms are read first, until a budget of postings is used: a term whose list no longer fits in what is left ends the search. A term is rarer the fewer entities carry it; for an entity that is not itself in the index, that count is the length of the term's list. The entities found are scored on all the terms they share with the subject, and the best 50 of compatible schema are kept.
 
-## Queue order
+## Pair queue
 
-The shortlist score is a sum over shared terms, so it grows with the number of terms a record has: two organisations whose long names are given in several scripts share more than two persons with the same name and birth date ever can. Ordered by that score, the queue would mostly hold term-rich records that resemble each other, ahead of short records that agree completely.
+Cross-referencing does not search entity by entity. It reads every posting list once, and each list that is no longer than the budget yields all the pairs of its entities. A pair is therefore a candidate if its two entities share at least one term that few enough entities carry, however many pairs either of them is in. The pairs are sorted on disk, scored, sorted again by score and read back best first as the caller consumes them, so only the pairs that are consumed are ever resolved to entities.
 
-The queue is therefore ordered by a score between 0 and 1 that asks how much of what the two entities could share they do share:
+A candidate pair is scored on all the terms it shares, including those of lists too long to yield pairs, exactly as a shortlist scores it.
 
-- the shortlist score of the pair is divided by the geometric mean of the scores each entity would have against a copy of itself;
-- the result is multiplied by `s / (s + 10)`, where `s` is the shortlist score, so that full agreement on very little — two records that consist of one common word — stays behind agreement on more.
+The queue can be as long as the scope's short lists make it: `pairs` and `xref` stop reading after the number of pairs they are asked for, but nothing shorter is chosen in advance. What that costs is temporary disk next to the index, 10 bytes for every term a candidate pair shares through a short list and 16 bytes per scored pair, and time in proportion. Memory does not grow with the number of pairs: it is the sort buffer (`sort_mb`, 256 MB by default), about 40 bytes per entity, four bytes for each posting of a list over the budget, and the pairs of clusters the linker holds a judgement between.
 
-This is the score returned with each pair. It only orders the queue: which candidates make an entity's shortlist is decided by the shortlist score, and enrichment results carry the shortlist score.
+A pair that could not become a suggestion takes no place in the queue. These are never written out:
 
-For that queue, a pair that could not become a suggestion is dropped before it is scored, so it takes no place in a shortlist or in the queue:
-
-- pairs the linker has already merged or judged, as of the moment the queue is chosen;
+- pairs of schemata that cannot match;
 - pairs in which neither entity is of the `range` schema, when xref is given one;
 - pairs of two Wikidata items, when the caller asks for it, as `xref` does.
+
+Pairs the linker has already merged or judged, as of the moment the queue is made, are dropped before the queue is ordered.
 
 Entities of the schemata passed to xref as `exclude_schemata`, and of schemata that descend from them, are not indexed at all, so they appear in no pair. Some schemata, such as Address, consist of short near-identical records that would otherwise crowd the queue.
 
 Decisions made while the queue is being consumed are checked again when each pair is read. Shortlists for enrichment apply none of these.
+
+With the `neighbour_limit` option, a pair is passed over while the queue is read if either of its entities has already been returned in that many pairs. It is off by default: an entity with many good counterparts keeps all of them, at the price of a queue in which one large group of near-identical records can take many places.
+
+## Posting budget
+
+The budget is 150 unless the `posting_budget` option of the index says otherwise (`xref` takes it in `blocker_options`). For the pair queue it is the longest list that is paired up, and it cannot exceed 16,383. For a shortlist it is the number of postings one search may read. It is the main lever on cost: a larger budget reaches candidates that only share more common terms, and since a list of *n* entities holds *n²/2* pairs, the pair queue's disk and time grow much faster than the budget.
+
+## Queue order
+
+The score of a pair's shared terms is a sum, so it grows with the number of terms a record has: two organisations whose long names are given in several scripts share more than two persons with the same name and birth date ever can. Ordered by that score, the queue would mostly hold term-rich records that resemble each other, ahead of short records that agree completely.
+
+The queue is therefore ordered by a score between 0 and 1 that asks how much of what the two entities could share they do share:
+
+- the score of the pair's shared terms is divided by the geometric mean of the scores each entity would have against a copy of itself;
+- the result is multiplied by `s / (s + 10)`, where `s` is the score of the shared terms, so that full agreement on very little — two records that consist of one common word — stays behind agreement on more.
+
+This is the score returned with each pair. Pairs of equal score are ordered by their entity IDs, so the same data and decisions give the same queue. Enrichment results carry the plain score of the shared terms.
 
 ## Interface
 

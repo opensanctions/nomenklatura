@@ -39,11 +39,11 @@ def test_native_retrieval(tmp_path: Path):
         idx.finalize()
         assert idx.ids(0, 2) == [r[0] for r in order[:2]]
         score = pytest.approx(log(2) * (1 / 3) ** 0.125)
-        assert [pair[:2] for pair in queue(idx, 1)] == [("z", "a")]
         assert idx.search_batch(rows[:3]) == [[("a", score)], [("z", score)], []]
         assert idx.search_batch(
             [("x", "Person", []), ("q", "Company", [("code", "rare")])]
         ) == [[], []]
+        assert [pair[:2] for pair in queue(idx, 1)] == [("z", "a")]
         idx.close()
         idx.close()
         with pytest.raises(ValueError):
@@ -134,8 +134,7 @@ def test_posting_budget_option_bounds_the_lists_a_search_reads(
         assert len(matches) == found
 
 
-def test_retrieval_limits_and_one_sided_pairs(tmp_path):
-    # The last two records both nominate the first 50, never one another.
+def test_retrieval_limits(tmp_path):
     rows = [(f"a{i:02}", "Person", [("code", "tie")]) for i in range(52)]
     rows.extend((f"b{i:03}", "Person", [("code", "common")]) for i in range(301))
     with closing(create(tmp_path / "limits.redb", "Person", budget=300)) as index:
@@ -149,29 +148,43 @@ def test_retrieval_limits_and_one_sided_pairs(tmp_path):
         )
         assert [key for key, _ in ties] == [key for key, _, _ in rows[:50]]
         assert common == []
-        pairs = {(a, b) for a, b, _ in queue(index, 2000)}
-        assert ("a51", "a00") in pairs
-        assert ("a51", "a50") not in pairs
-        assert len(pairs) == 52 * 51 // 2 - 1
 
 
-def test_top_pairs_bounded_union(tmp_path: Path):
-    # Three identical records plus a background document for nonzero IDF.
+@pytest.mark.parametrize("max_pairs", [0, 1, 2, 3, 10])
+@pytest.mark.parametrize("reverse", [False, True], ids=["added a-d", "added d-a"])
+def test_queue_holds_the_first_pairs_in_id_order_among_equals(
+    tmp_path: Path, max_pairs, reverse
+):
     rows = [
         (key, "Person", [("code", "shared" if key != "d" else "other")]) for key in "abcd"
     ]
-    for n, order in enumerate([rows, rows[::-1]]):
-        index = create(tmp_path / f"union{n}.redb", "Person")
-        try:
-            index.add_batch(order)
-            index.finalize()
-            expected = [("b", "a"), ("c", "a"), ("c", "b")]
-            for k in (0, 1, 2, 3, 10):
-                found = list(queue(index, k))
-                assert [pair[:2] for pair in found] == expected[:k]
-                assert len({score for _, _, score in found}) <= 1
-        finally:
-            index.close()
+    with closing(create(tmp_path / "union.redb", "Person")) as index:
+        index.add_batch(rows[::-1] if reverse else rows)
+        index.finalize()
+        found = list(queue(index, max_pairs))
+    expected = [("b", "a"), ("c", "a"), ("c", "b")]
+    assert [pair[:2] for pair in found] == expected[:max_pairs]
+    assert len({score for _, _, score in found}) <= 1
+
+
+@pytest.mark.parametrize(("limit", "pairs"), [(None, 10), (1, 2), (2, 4), ("2", 4)])
+def test_neighbour_limit_option_bounds_the_pairs_of_one_entity(
+    tmp_path: Path, limit, pairs
+):
+    dataset = Dataset.make({"name": "test"})
+    view = Mock()
+    view.entities.return_value = [
+        StatementEntity.from_data(
+            dataset,
+            {"schema": "Person", "id": key, "properties": {"name": [name]}},
+        )
+        for key, name in [*((key, "Paul Example") for key in "abcde"), ("z", "Other")]
+    ]
+    index = Index(view, tmp_path, options={"neighbour_limit": limit})
+    index.build()
+    queue = index._queue(100, Linker(), False)
+    assert len(list(queue)) == pairs
+    index.close()
 
 
 def test_ranking_arithmetic(tmp_path):
@@ -200,6 +213,9 @@ def test_ranking_arithmetic(tmp_path):
             for row in order:
                 idx.add_batch([row])
             idx.finalize()
+            left, right, empty = idx.search_batch([rows[0], rows[1], rows[4]])
+            assert dict(left)["b"] == dict(right)["a"] == pytest.approx(expected)
+            assert empty == []
             before = list(queue(idx, 20))
             assert len(before) == 6
             assert before[0][:2] == ("b", "a")
@@ -208,9 +224,6 @@ def test_ranking_arithmetic(tmp_path):
                 reference = before
             else:
                 assert before == reference
-            left, right, empty = idx.search_batch([rows[0], rows[1], rows[4]])
-            assert dict(left)["b"] == dict(right)["a"] == pytest.approx(expected)
-            assert empty == []
         with pytest.raises(ValueError, match="closed"):
             idx.stats()
 
