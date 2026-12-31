@@ -3,7 +3,6 @@ use crate::linker::python::ClusterIndex;
 use crate::python::index_error;
 use crate::store::{Selection, python::PyEntityIndex};
 use pyo3::prelude::*;
-use std::collections::HashMap;
 
 #[pyclass(name = "PairQueue", module = "nomenklatura._core")]
 pub(crate) struct PyPairQueue(pub(crate) PairQueue);

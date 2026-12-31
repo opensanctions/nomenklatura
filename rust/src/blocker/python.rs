@@ -98,6 +98,7 @@ impl PyBlockerIndex {
     /// closed from then on. `neighbours` is the most pairs any one entity
     /// may appear in, and `sort_mb` the memory pairs are sorted in.
     #[pyo3(signature=(max_pairs, linker, live, skip_qids=false, neighbours=None, sort_mb=256))]
+    #[allow(clippy::too_many_arguments)]
     fn queue(
         &mut self,
         py: Python<'_>,
