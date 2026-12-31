@@ -94,8 +94,8 @@ same small neighbourhoods.
 The [blocking index](blocker.md) needs one pass over the matchable entities
 of a scope.
 For cross-referencing a scope against itself it needs only the name,
-identifier and date values of each cluster, and can skip entity assembly
-entirely. For enrichment the index is built from assembled entities, because
+identifier and date values of each cluster, and whether the cluster consists
+of external statements only, and can skip entity assembly entirely. For enrichment the index is built from assembled entities, because
 it shares a tokenizer with the query side.
 
 Either way this is a full scan that touches a subset of schemata and a subset

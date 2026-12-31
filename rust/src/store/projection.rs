@@ -5,7 +5,9 @@ use crate::{Result, invalid};
 use redb::ReadableDatabase;
 use std::collections::{BTreeSet, HashMap, HashSet};
 
-pub type Projected = (String, String, Vec<(String, String)>);
+/// A cluster as blocking reads it: its ID, effective schema and selected
+/// values, and whether every statement the view shows of it is external.
+pub type Projected = (String, String, Vec<(String, String)>, bool);
 
 pub struct Projection {
     pub matchable: BTreeSet<String>,
@@ -34,12 +36,14 @@ impl EntityIndex {
                 // A cluster mixing unrelated schemas cannot be assembled by
                 // readers either; leave it out instead of failing the build.
                 let mut incompatible = false;
+                let mut external = true;
                 let mut values = Vec::new();
                 for &(_, block, _) in blocks {
                     tables.statements(block, |statement| {
                         if statement.external && !selection.external {
                             return Ok(());
                         }
+                        external &= statement.external;
                         let (schema, meta) = model
                             .ancestors
                             .get_key_value(label(&self.labels, statement.schema)?)
@@ -66,7 +70,7 @@ impl EntityIndex {
                     && !incompatible
                     && model.matchable.contains(schema)
                 {
-                    batch.push((key.to_owned(), schema.to_owned(), values));
+                    batch.push((key.to_owned(), schema.to_owned(), values, external));
                     if batch.len() == BATCH {
                         emit(std::mem::replace(&mut batch, Vec::with_capacity(BATCH)))?;
                     }

@@ -75,7 +75,8 @@ EntityRow = tuple[
 
 EntityGroup = list[tuple[str, list[EntityRow]]]
 
-ProjectedRow = tuple[str, str, list[tuple[str, str]]]
+# ID, schema and property values, then whether the cluster is external.
+ProjectedRow = tuple[str, str, list[tuple[str, str]], bool]
 
 class EntityIndex:
     """Immutable source statements, indexed by entity, schema and reference."""

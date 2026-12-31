@@ -63,6 +63,31 @@ def test_native_projection(tmp_path, resolver):
                     assert [i for i, _ in matches[0]] == ([head] if present else [])
 
 
+@pytest.mark.parametrize(
+    ("merged", "external"),
+    [
+        (None, {"a": False, "b": False, "c": False, "e": True, "f": False}),
+        (("e", "f"), {"a": False, "b": False, "c": False, "NK": False}),
+    ],
+    ids=["external statements only", "merged with a verified entity"],
+)
+def test_projection_marks_clusters_of_external_statements_only(
+    tmp_path, resolver, merged, external
+):
+    ds, path = source(tmp_path)
+    if merged is not None:
+        resolver.decide(*merged, Judgement.POSITIVE)
+    with closing(RedbStore(ds, resolver.linker, path)) as store:
+        found = {}
+
+        def collect(batch):
+            for key, _, _, flag in batch:
+                found["NK" if key.startswith("NK-") else key] = flag
+
+        XrefProjection().scan(store.default_view(external=True), collect)
+        assert found == external
+
+
 def test_projection_batches(tmp_path, resolver):
     ds = Dataset.make({"name": "alpha"})
     path = tmp_path / "source.redb"
@@ -80,8 +105,8 @@ def test_projection_batches(tmp_path, resolver):
 
         def collect(batch):
             sizes.append(len(batch))
-            for key, schema, values in batch:
-                assert schema == "Company" and values == []
+            for key, schema, values, external in batch:
+                assert schema == "Company" and values == [] and not external
                 ids.add(key)
 
         projection.scan(store.default_view(), collect)
@@ -242,6 +267,10 @@ def test_pairs_leave_out_what_cannot_be_suggested(
             ("o2", "Organization", "Theta Iota"),
         ]
     ]
+    statements += [
+        Statement(key, "name", "Person", "Kappa Lambda", "alpha", external=True)
+        for key in ("x1", "x2")
+    ]
     if judged is not None:
         resolver.decide(*judged, Judgement.NEGATIVE)
     if native:
@@ -254,7 +283,7 @@ def test_pairs_leave_out_what_cannot_be_suggested(
             for statement in statements:
                 writer.add_statement(statement)
     with closing(store):
-        index = Index(store.default_view(), tmp_path / "work")
+        index = Index(store.default_view(external=True), tmp_path / "work")
         schemata = None if exclude is None else [model.get(s) for s in exclude]
         index._build_xref(exclude_schemata=schemata)
         found = [{a.id, b.id} for a, b, _ in index.pairs(10, **options)]
