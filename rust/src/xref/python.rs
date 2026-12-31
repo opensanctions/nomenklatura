@@ -3,9 +3,10 @@ use crate::linker::python::ClusterIndex;
 use crate::python::index_error;
 use crate::store::{Selection, python::PyEntityIndex};
 use pyo3::prelude::*;
+use std::collections::HashMap;
 
 #[pyclass(name = "PairQueue", module = "nomenklatura._core")]
-pub(crate) struct PyPairQueue(PairQueue);
+pub(crate) struct PyPairQueue(pub(crate) PairQueue);
 
 #[pymethods]
 impl PyPairQueue {
@@ -23,8 +24,16 @@ impl PyPairQueue {
         slf
     }
 
-    fn __next__(&mut self) -> Option<Pair> {
-        self.0.next()
+    fn __next__(&mut self, py: Python<'_>) -> PyResult<Option<Pair>> {
+        py.detach(|| self.0.next_pair()).map_err(index_error)
+    }
+
+    fn stats(&self) -> HashMap<&'static str, u64> {
+        self.0.stats.clone()
+    }
+
+    fn close(&mut self, py: Python<'_>) {
+        py.detach(|| self.0.close());
     }
 
     fn read_pair(

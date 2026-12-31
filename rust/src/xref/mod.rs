@@ -5,34 +5,48 @@ pub(crate) mod python;
 use crate::Result;
 use crate::linker::{Decision, Judgements};
 use crate::store::{EntityIndex, Group, Selection};
+use std::collections::HashMap;
 
 pub type Pair = (String, String, f64);
 pub type ResolvedPair = (String, Group, String, Group, f64);
 
 pub struct PairQueue {
-    pairs: std::vec::IntoIter<Pair>,
+    pairs: Box<dyn Iterator<Item = Result<Pair>> + Send + Sync>,
     consumed: usize,
-}
-
-impl Iterator for PairQueue {
-    type Item = Pair;
-    fn next(&mut self) -> Option<Pair> {
-        let pair = self.pairs.next()?;
-        self.consumed += 1;
-        Some(pair)
-    }
+    /// What producing the queue took, if its source keeps count.
+    pub stats: HashMap<&'static str, u64>,
 }
 
 impl PairQueue {
     pub fn new(pairs: Vec<Pair>) -> Self {
+        Self::lazy(pairs.into_iter().map(Ok), HashMap::new())
+    }
+
+    /// Read pairs from a source as they are consumed.
+    pub fn lazy(
+        pairs: impl Iterator<Item = Result<Pair>> + Send + Sync + 'static,
+        stats: HashMap<&'static str, u64>,
+    ) -> Self {
         Self {
-            pairs: pairs.into_iter(),
+            pairs: Box::new(pairs),
             consumed: 0,
+            stats,
         }
+    }
+
+    pub fn next_pair(&mut self) -> Result<Option<Pair>> {
+        let pair = self.pairs.next().transpose()?;
+        self.consumed += usize::from(pair.is_some());
+        Ok(pair)
     }
 
     pub fn consumed(&self) -> usize {
         self.consumed
+    }
+
+    /// Release the source of the pairs; none are returned afterwards.
+    pub fn close(&mut self) {
+        self.pairs = Box::new(std::iter::empty());
     }
 
     pub fn read_pair(
@@ -41,7 +55,7 @@ impl PairQueue {
         selection: &Selection<'_>,
         decisions: &Judgements,
     ) -> Result<Option<ResolvedPair>> {
-        for (a, b, score) in self.by_ref() {
+        while let Some((a, b, score)) = self.next_pair()? {
             let a = selection.canonical(&a);
             let b = selection.canonical(&b);
             // Identifier format policy belongs to the consumer.
