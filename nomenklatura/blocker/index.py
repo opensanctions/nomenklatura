@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
 from itertools import islice
@@ -22,6 +23,9 @@ from nomenklatura.store.redb import RedbView
 if TYPE_CHECKING:
     from nomenklatura._core import IndexRow
 
+log = logging.getLogger(__name__)
+
+OPTIONS = ("posting_budget", "max_candidates", "neighbour_limit", "sort_mb")
 BlockingMatches = list[tuple[Identifier, float]]
 R = TypeVar("R")
 
@@ -52,13 +56,15 @@ class Index(Generic[DS, SE]):
     `cache_mb` is the index's page cache, used while it is built and
     searched; leave it out to use `NOMENKLATURA_BLOCKER_CACHE`.
 
-    Options:
+    Options, of which any other key is ignored with a warning:
 
     - `posting_budget`: the longest list of entities sharing a term that is
       read, 150 if not given. `pairs` pairs up the entities of every list up
       to that length; a search reads lists, rarest first, until that many
       entities have been read. A larger budget reaches candidates that only
       share more common terms, at a cost that grows with it.
+    - `max_candidates`: the most candidates a search returns for one entity,
+      50 if not given.
     - `neighbour_limit`: the most pairs `pairs` returns for any one entity.
       Not limited if not given.
     - `sort_mb`: the memory `pairs` may use to sort pairs, 256 if not given.
@@ -72,11 +78,17 @@ class Index(Generic[DS, SE]):
         cache_mb: int | None = None,
         options: dict[str, Any] | None = None,
     ):
-        budget = (options or {}).get("posting_budget")
+        options = options or {}
+        for key in options:
+            if key not in OPTIONS:
+                log.warning("Unknown blocker option: %s", key)
+        budget = options.get("posting_budget")
         self.posting_budget = None if budget is None else int(budget)
-        neighbours = (options or {}).get("neighbour_limit")
+        candidates = options.get("max_candidates")
+        self.max_candidates = None if candidates is None else int(candidates)
+        neighbours = options.get("neighbour_limit")
         self.neighbour_limit = None if neighbours is None else int(neighbours)
-        self.sort_mb = int((options or {}).get("sort_mb", 256))
+        self.sort_mb = int(options.get("sort_mb", 256))
         self.consumed = 0
         self.cache_mb = settings.BLOCKER_CACHE if cache_mb is None else cache_mb
         self.view = view
@@ -241,7 +253,7 @@ class Index(Generic[DS, SE]):
     ) -> Iterator[tuple[Identifier, BlockingMatches]]:
         """Include empty groups so confirmed matches survive failed discovery."""
         for batch in batched(rows(entities, self._projection.fields), 128):
-            results = self._reader.search_batch(list(batch))
+            results = self._reader.search_batch(list(batch), self.max_candidates)
             for (sid, *_), matches in zip(batch, results, strict=True):
                 yield (
                     Identifier.get(sid),

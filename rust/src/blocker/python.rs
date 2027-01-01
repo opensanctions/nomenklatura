@@ -87,10 +87,18 @@ impl PyBlockerIndex {
     fn stats(&mut self) -> PyResult<HashMap<&'static str, u64>> {
         self.inner()?.stats().map_err(index_error)
     }
-    fn search_batch(&mut self, py: Python<'_>, subjects: Vec<Row>) -> PyResult<Vec<Matches>> {
+    #[pyo3(signature=(subjects, limit=None))]
+    fn search_batch(
+        &mut self,
+        py: Python<'_>,
+        subjects: Vec<Row>,
+        limit: Option<i64>,
+    ) -> PyResult<Vec<Matches>> {
         let index = self.inner()?;
         let subjects = entities(subjects);
-        py.detach(|| index.search_batch(&subjects))
+        // Zero stands in for any value below one, which the index rejects.
+        let limit = limit.map(|l| usize::try_from(l).unwrap_or(0));
+        py.detach(|| index.search_batch(&subjects, limit))
             .map_err(index_error)
     }
     /// Turn the index into its queue of pairs, which is read from disk as it

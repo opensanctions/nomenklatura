@@ -104,9 +104,14 @@ def test_native_ftm(tmp_path: Path):
         ({"max_bucket_size": 2}, 3),
         ({"posting_budget": 0}, None),
         ({"posting_budget": -5}, None),
+        ({"max_candidates": 2}, 2),
+        ({"max_candidates": "2"}, 2),
+        ({"max_candidates": 5}, 3),
+        ({"max_candidates": 0}, None),
+        ({"max_candidates": -5}, None),
     ],
 )
-def test_posting_budget_option_bounds_the_lists_a_search_reads(
+def test_search_options_bound_the_lists_read_and_the_candidates_returned(
     tmp_path: Path, options, found
 ):
     dataset = Dataset.make({"name": "test"})
@@ -126,12 +131,36 @@ def test_posting_budget_option_bounds_the_lists_a_search_reads(
     view.entities.return_value = people[:4]
     with closing(Index(view, tmp_path, options=options)) as index:
         if found is None:
-            with pytest.raises(ValueError, match="posting budget"):
+            with pytest.raises(ValueError, match="must be at least 1"):
                 index.build()
+                list(index.match_entities(people[4:]))
             return
         index.build()
         ((_, matches),) = index.match_entities(people[4:])
         assert len(matches) == found
+
+
+@pytest.mark.parametrize(
+    ("options", "unknown"),
+    [
+        (None, []),
+        (
+            {
+                "posting_budget": 3,
+                "max_candidates": 2,
+                "neighbour_limit": 1,
+                "sort_mb": 8,
+            },
+            [],
+        ),
+        ({"max_bucket_size": 2, "posting_budget": 3}, ["max_bucket_size"]),
+        ({"budget": 1, "limit": 2}, ["budget", "limit"]),
+    ],
+)
+def test_unknown_options_are_warned_about(tmp_path: Path, caplog, options, unknown):
+    with caplog.at_level("WARNING", logger="nomenklatura.blocker.index"):
+        Index(Mock(), tmp_path, options=options)
+    assert [record.args for record in caplog.records] == [(key,) for key in unknown]
 
 
 def test_retrieval_limits(tmp_path):

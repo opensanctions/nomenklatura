@@ -6,7 +6,9 @@ use crate::{Result, invalid};
 use redb::{ReadOnlyTable, ReadableDatabase, ReadableTable};
 use std::collections::HashSet;
 
-const MAX_NEIGHBOURS: usize = 50;
+/// The most candidates a search returns for one subject, unless it is told
+/// otherwise.
+pub const DEFAULT_MAX_CANDIDATES: usize = 50;
 
 struct Tables {
     docs: ReadOnlyTable<u32, Doc>,
@@ -61,8 +63,17 @@ fn cut<T: Copy + Ord, K: Ord>(
 
 impl BlockerIndex {
     /// Shortlist the indexed entities that share rare terms with each
-    /// subject, which need not be in the index itself.
-    pub fn search_batch(&mut self, subjects: &[Entity]) -> Result<Vec<Matches>> {
+    /// subject, which need not be in the index itself. `limit` is the most
+    /// candidates returned for one subject.
+    pub fn search_batch(
+        &mut self,
+        subjects: &[Entity],
+        limit: Option<usize>,
+    ) -> Result<Vec<Matches>> {
+        let limit = limit.unwrap_or(DEFAULT_MAX_CANDIDATES);
+        if limit < 1 {
+            return Err(invalid("max candidates must be at least 1").into());
+        }
         self.stats()?;
         let tables = self.tables()?;
         let mut work = Work::default();
@@ -80,7 +91,7 @@ impl BlockerIndex {
                     terms.push(self.weigh(term, u32::try_from(list.value().len() / 4)?));
                 }
             }
-            let found = self.neighbours(&tables, &mut work, id, sid, &terms)?;
+            let found = self.neighbours(&tables, &mut work, id, sid, &terms, limit)?;
             let mut matches = Vec::with_capacity(found.len());
             for (score, doc) in found {
                 matches.push((tables.id(doc)?, score));
@@ -120,6 +131,7 @@ impl BlockerIndex {
         id: &str,
         schema: u32,
         terms: &[(u64, Weight)],
+        limit: usize,
     ) -> Result<Vec<(f64, u32)>> {
         work.queries += 1;
         let mut results = vec![];
@@ -170,7 +182,7 @@ impl BlockerIndex {
             }
             results.push((score(common, mass * norm, &mut hits), doc));
         }
-        cut(&mut results, MAX_NEIGHBOURS, |doc| tables.id(doc))?;
+        cut(&mut results, limit, |doc| tables.id(doc))?;
         Ok(results)
     }
 }
@@ -211,7 +223,7 @@ mod tests {
             assert_eq!(index.stats()?["postings"], 23);
             assert!(index.add_batch(&[]).is_err());
             let query = row("m", "Person", &["common", "rare", "absent"]);
-            let matches = &index.search_batch(&[query])?[0];
+            let matches = &index.search_batch(std::slice::from_ref(&query), None)?[0];
             assert_eq!(matches.len(), found, "budget {budget}");
             assert_eq!(index.stats()?["reads"], reads, "budget {budget}");
             assert_eq!(index.stats()?["lookups"], found as u64);
@@ -219,7 +231,10 @@ mod tests {
                 assert_eq!(matches[0].0, "z");
                 assert_eq!(matches[1].0, "a");
                 assert!(matches[1].1 < matches[0].1);
+                let best = &index.search_batch(std::slice::from_ref(&query), Some(1))?[0];
+                assert_eq!(best[..], matches[..1]);
             }
+            assert!(index.search_batch(&[query], Some(0)).is_err());
         }
         let path = dir.path().join("none.redb");
         assert!(BlockerIndex::create(&path, &compat, fields, 64 << 20, None, Some(0)).is_err());

@@ -398,7 +398,7 @@ mod tests {
                 own.insert(row.value().0.to_owned(), row.value().4);
             }
             drop(docs);
-            let searched = index.search_batch(&rows).unwrap();
+            let searched = index.search_batch(&rows, None).unwrap();
             let stream = stream(index, Options::default());
             let mut found = 0;
             for ((id, ..), matches) in rows.iter().zip(searched) {

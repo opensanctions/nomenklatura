@@ -9,6 +9,7 @@ mod stream;
 mod terms;
 
 pub use index::{BlockerIndex, DEFAULT_POSTING_BUDGET};
+pub use search::DEFAULT_MAX_CANDIDATES;
 pub use stream::{LONGEST_LIST, PairStream};
 pub use terms::Kind;
 
