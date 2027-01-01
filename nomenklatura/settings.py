@@ -18,5 +18,10 @@ STATEMENT_BATCH = env_int("NOMENKLATURA_STATEMENT_BATCH", 1500)
 DUCKDB_MEMORY = env_opt("NOMENKLATURA_DUCKDB_MEMORY")
 DUCKDB_THREADS = env_opt("NOMENKLATURA_DUCKDB_THREADS")
 
+# Page cache sizes of the redb files, in megabytes. A cache size is not a
+# memory limit: the process grows by more than the cache does.
+STORE_CACHE = env_int("NOMENKLATURA_STORE_CACHE", 16)
+BLOCKER_CACHE = env_int("NOMENKLATURA_BLOCKER_CACHE", 64)
+
 LEVELDB_MAX_FILES = env_int("NOMENKLATURA_LEVELDB_MAX_FILES", 500)
 LEVELDB_BUFFER = env_int("NOMENKLATURA_LEVELDB_BUFFER", 20)

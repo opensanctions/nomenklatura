@@ -79,7 +79,9 @@ class ReconcileState(Generic[DS, SE]):
                 candidate
                 for candidate in item.candidates
                 if candidate[0].id is not None
-                and self.resolver.check_candidate(item.person.id, candidate[0].id)
+                and self.resolver.linker.check_candidate(
+                    item.person.id, candidate[0].id
+                )
             ]
             self.person = item.person
             self.candidates = candidates
@@ -95,7 +97,7 @@ class ReconcileState(Generic[DS, SE]):
             )
         else:
             item = self.candidates[self.highlight][0]
-            if item.id is not None and self.resolver.check_candidate(
+            if item.id is not None and self.resolver.linker.check_candidate(
                 self.person.id, item.id
             ):
                 apply_judgement(

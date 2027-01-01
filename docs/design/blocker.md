@@ -63,9 +63,9 @@ values of all its members, so a well-merged entity carries many names and
 identifiers and collides with more of the index than a single source record.
 
 What it uses of an entity is the evidence a person would use: names and
-their parts, recognised name elements that are shared between scripts and
-spellings, identifiers, dates, countries, phone numbers, email addresses,
-address words and distinctive words from other text.
+their words, forms of those words that are shared between scripts and
+spellings, identifiers, dates, phone numbers, email addresses, web addresses
+and address words.
 
 The property of this data that drives everything else is skew. Most terms
 belong to one or a handful of entities and are cheap and decisive. A small
@@ -86,9 +86,10 @@ is built once from the view, including external statements. The result is a
 single queue of the best pairs across the whole scope, bounded to a multiple
 of the number of suggestions wanted.
 
-The queue is frozen once chosen, and the index is released before scoring
-starts. The linker, the live view of the [resolver](resolver.md), is not
-frozen: merges decided during the run change the
+The queue is frozen once chosen. It is kept on disk and read as scoring
+proceeds, so that its length weighs on neither memory nor the time before
+the first pair is scored. The linker, the live view of the
+[resolver](resolver.md), is not frozen: merges decided during the run change the
 clusters, so each pair is read against the current state, and pairs that have
 been decided or have collapsed into one cluster are skipped.
 
@@ -134,15 +135,8 @@ Recall is currently given up in these places, each for a resource reason:
 | Loss | What is missed | What it saves |
 |---|---|---|
 | Frequent terms do not retrieve | pairs that share only common terms, such as a common name and a birth date | the join over long posting lists |
-| Shortlist cap per entity | counterparts beyond the cap for an entity with many plausible ones | memory and matcher calls per entity |
+| Shortlist cap per entity, in enrichment and optionally in cross-referencing | counterparts beyond the cap for an entity with many plausible ones | memory and matcher calls per entity |
 | Queue cap per run | everything ranked below the cap, until a later run | holding and scoring an unbounded queue |
-| Queue chosen without judgements | undecided pairs displaced by decided ones that rank higher | consulting the linker during selection |
-| Reduced evidence in the projected build | pairs that only collide on a name in another script, an address, a phone number or an email | assembling every entity to tokenize it |
-
-The last row applies to cross-referencing from a store that can project
-values without assembling entities. That build uses names as written,
-identifiers and full dates. Names in different scripts collide only when an
-entity already carries both forms.
 
 ## Resources
 
@@ -235,8 +229,8 @@ and are evidence for the forces, not a benchmark.
   enough.
 - **Disk is available and temporary.** Staging on disk during a build, and
   discarding it afterwards, is the cheap resource.
-- **Release early.** Once a pair queue is chosen the index is no longer
-  needed, and scoring is the longest phase of a run.
+- **Release early.** What was held in memory to choose a pair queue is not
+  needed to read it, and scoring is the longest phase of a run.
 
 ## Lifecycle
 

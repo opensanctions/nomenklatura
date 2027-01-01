@@ -70,10 +70,10 @@ artifacts, one per dataset version.
   median dataset has a few thousand.
 
 These figures come from one small dataset artifact and from a 38 million row
-published export of about 500 datasets. Two things were not measured: the
-share of external statements in an enrichment dataset, and the full company
-registers that enrichment matches against, which are larger than anything in
-that export.
+published export of about 500 datasets. In the full collection, about half
+of all statements are external. Not measured: the largest company registers
+that enrichment matches against, which are larger than anything in that
+export.
 
 ## Use scenarios
 
@@ -94,8 +94,8 @@ same small neighbourhoods.
 The [blocking index](blocker.md) needs one pass over the matchable entities
 of a scope.
 For cross-referencing a scope against itself it needs only the name,
-identifier and date values of each cluster, and can skip entity assembly
-entirely. For enrichment the index is built from assembled entities, because
+identifier and date values of each cluster, and whether the cluster consists
+of external statements only, and can skip entity assembly entirely. For enrichment the index is built from assembled entities, because
 it shares a tokenizer with the query side.
 
 Either way this is a full scan that touches a subset of schemata and a subset
@@ -181,19 +181,21 @@ assembles and exports entities.
 
 ### Where time and memory go
 
-On the published export of about four million entities and 26 million
+On the full collection, about four million entities and tens of millions of
 statements, measured on a development machine:
 
 | Phase | Time | Note |
 |---|---|---|
-| Build | 15 s to 2 min | dominated by ordering the input |
-| Full scan with assembly | about 1 min | |
-| Nested traversal of every entity | 5 to 18 min | dominated by reverse edges |
+| Build | minutes | |
+| Full scan with assembly | a minute or two | |
+| Nested traversal of every entity | ten minutes to an hour | dominated by reverse edges |
 
-- **Ordering the input sets the memory peak.** Sorting all statements of a
-  multi-dataset scope takes whatever memory it is given: about 8 GB when
-  allowed, or 1.6 GB with eight gigabytes of temporary disk instead.
-  Everything after the build needs less.
+- **Ordering the input sets the memory peak, where the input is ordered.**
+  A store that keeps one record per entity has to sort all statements of a
+  multi-dataset scope, and the sort takes whatever memory it is given:
+  several gigabytes, or less with as much temporary disk instead. A store
+  that keeps statements as they arrive needs no sort, and its build memory
+  stays in the hundreds of megabytes whatever the scope.
 - **Traversal sets the runtime.** Following reverse edges for every entity
   takes several times longer than scanning them.
 - **A few entities are pathological.** A position held by thousands of
@@ -227,9 +229,9 @@ statements, measured on a development machine:
 - **Disk fills too.** Scratch space is cheap but finite, and jobs have been
   evicted for exceeding it while converting or sorting the largest inputs.
 
-Not measured: how the build behaves on the largest single registers, and
-the cost of two stores and a blocking index open together during
-enrichment.
+A register of tens of millions of statements builds in minutes, and an
+enrichment run with two stores and a blocking index open stays within a few
+gigabytes. Not measured: the largest registers, which are larger still.
 
 ## Forces and constraints
 
@@ -238,7 +240,8 @@ enrichment.
   scenario that reads a small part of the store still pays for all of it.
 - **Input order is only partly given.** A single artifact arrives grouped by
   entity. Several artifacts do not, and the same entity ID can appear in
-  more than one.
+  more than one. A store that needs each entity contiguous has to sort; one
+  that keeps statements does not.
 - **Cluster membership is resolved on read.** A live linker rules out
   storing merged entities. The store keeps source entities and combines them
   when asked.
@@ -258,9 +261,14 @@ enrichment.
   budget is not good enough, because exceeding it loses the run.
 - **Neighbourhoods are unbounded.** Work per entity has to be capped or
   streamed, since a single entity can be referenced by thousands.
-- **Scopes filter at read time.** One store serves views of different scopes
-  and with or without external statements, so neither can be decided at
-  build time.
+- **Scopes filter at read time.** One store serves views of different
+  scopes, so scope cannot be decided at build time. External statements can
+  be left out at build time only when no reader of that store will ask for
+  them, as in an export.
+- **Statement order within an entity is not given.** Two source statements
+  can resolve to the same statement ID once their references are resolved,
+  and assembly keeps the first one read. Which one that is depends on the
+  order a backend reads in.
 
 ## Non-goals
 
@@ -275,6 +283,6 @@ The `Store` and `View` interface in `nomenklatura/store/base.py` is shared by
 several implementations: `MemoryStore` for file-based command line use,
 `SQLStore` and `LevelStore` for persistent statement storage,
 `DuckDBBatchStore` for reading statement relations through DuckDB, and
-`RedbStore`, which is built in bulk from a statement relation and read
-through the Rust core. The scenarios on this page are the ones the last two
+`RedbStore`, which is built in bulk from statement files and read through
+the Rust core. The scenarios on this page are the ones the last two
 are designed for.

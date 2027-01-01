@@ -1,4 +1,7 @@
 *.pyc
+/rust/target/
+/nomenklatura/_core*.so
+/nomenklatura/_core*.pyd
 *.DS_Store
 *.sqlite3
 *.egg-info

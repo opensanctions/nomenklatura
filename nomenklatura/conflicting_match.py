@@ -29,7 +29,7 @@ class ConflictingMatchReporter(Generic[SE]):
     def get_conflicting_matches(self) -> Generator[tuple[str, str, str], None, None]:
         for candidate_id, matches in self.matches.items():
             for left_id, right_id in combinations(matches, 2):
-                judgement = self.resolver.get_judgement(left_id, right_id)
+                judgement = self.resolver.linker.get_judgement(left_id, right_id)
                 if judgement == Judgement.NEGATIVE:
                     yield candidate_id, left_id, right_id
 

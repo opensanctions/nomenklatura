@@ -9,7 +9,7 @@ on:
   pull_request:
 
 permissions:
-  id-token: write
+  contents: read
 
 jobs:
   build:
@@ -42,10 +42,21 @@ jobs:
 
     steps:
       - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust
       - name: Set up Python
         uses: actions/setup-python@v7
         with:
           python-version: "3.14"
+      - name: Check Rust sources and bindings
+        if: matrix.db_url == 'sqlite:///:memory:'
+        run: |
+          make rust-fmt-check rust-test
+          cargo clippy --locked --manifest-path rust/Cargo.toml --all-targets --features python -- -D warnings
       - name: Install dependencies
         env:
           DEBIAN_FRONTEND: noninteractive
@@ -61,30 +72,63 @@ jobs:
           NOMENKLATURA_DB_URL: ${{ matrix.db_url }}
         run: |
           make test
-  
-  release:
+
+  wheels:
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-latest, target: x86_64, manylinux: auto }
+          - { os: ubuntu-latest, target: aarch64, manylinux: auto }
+          - { os: ubuntu-latest, target: x86_64, manylinux: musllinux_1_2 }
+          - { os: ubuntu-latest, target: aarch64, manylinux: musllinux_1_2 }
+          - { os: macos-latest, target: x86_64 }
+          - { os: macos-latest, target: aarch64 }
+          - { os: windows-latest, target: x64 }
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+      # abi3-py311 produces one wheel per platform for CPython 3.11+.
+      - uses: PyO3/maturin-action@v1
+        with:
+          target: ${{ matrix.target }}
+          manylinux: ${{ matrix.manylinux || 'auto' }}
+          args: --release --locked --out dist --manifest-path rust/Cargo.toml
+      - uses: actions/upload-artifact@v7
+        with:
+          name: dist-${{ matrix.os }}-${{ matrix.target }}-${{ matrix.manylinux || 'native' }}
+          path: dist/*.whl
+          if-no-files-found: error
+
+  sdist:
     needs: build
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - name: Set up Python
-        uses: actions/setup-python@v7
+      - uses: PyO3/maturin-action@v1
         with:
-          python-version: "3.14"
-      - name: Install dependencies
-        env:
-          DEBIAN_FRONTEND: noninteractive
-        run: |
-          sudo apt-get install -y -qq libicu-dev libleveldb-dev
-          python -m pip install --upgrade pip wheel pyicu
-          pip install -e '.[dev]'
-      - name: Create a release
-        run: |
-          python3 -m build --wheel
-      - name: Publish a Python distribution to PyPI
-        if: github.event_name == 'push' && startsWith(github.event.ref, 'refs/tags')
-        uses: pypa/gh-action-pypi-publish@release/v1
+          command: sdist
+          args: --out dist --manifest-path rust/Cargo.toml
+      - uses: actions/upload-artifact@v7
+        with:
+          name: dist-sdist
+          path: dist/*.tar.gz
+          if-no-files-found: error
+
+  release:
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')
+    needs: [wheels, sdist]
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write
+      contents: read
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: dist-*
+          path: dist
+          merge-multiple: true
+      - uses: pypa/gh-action-pypi-publish@release/v1
         with:
           skip-existing: true
-          verbose: true
-  
